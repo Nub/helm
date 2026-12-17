@@ -1,5 +1,6 @@
 import { all, get, now, run } from './db.ts';
 import { isOwnHelm } from './ownhelm.ts';
+import { gptAvailable } from './codex.ts';
 
 /**
  * Per-project on/off settings, declared here with their default and grouped as Setup shows them. The table
@@ -18,6 +19,8 @@ export const SETTING_GROUPS: SettingGroup[] = [
   { id: 'planning', title: 'Planning', description: 'How closely the work follows the Spec.' },
   { id: 'builds', title: 'Builds', description: 'Where build output is kept, so builds stay incremental.' },
   { id: 'checks', title: 'Checks', description: "When the builder finishes a batch, Helm runs the project's full checks on it." },
+  { id: 'haiku', title: 'Haiku checks', description: 'A cheap second look by Haiku 5.5 at what passes through the project. It never stands between an agent and its work.' },
+  { id: 'models', title: 'Builders on GPT', description: 'GPT is signed in with your ChatGPT plan: builders can run on it by choice, or when Claude runs out of usage.' },
 ];
 
 export const SETTINGS: SettingDef[] = [
@@ -44,13 +47,26 @@ export const SETTINGS: SettingDef[] = [
     key: 'director_context',
     group: 'agent-context',
     label: "Director's context",
-    detail: "How much the director's session holds before Claude summarises it. Every turn re-reads all of it, so a smaller one costs far fewer tokens; its knowledge, journal and searchable history keep what matters. Takes effect at its next session.",
+    detail: "How much the director's session holds before Helm continues it in a fresh session (its note, the open requests, its work in flight, the user's last messages). Every turn re-reads all of it, so a smaller one costs far fewer tokens; its knowledge, journal and searchable history keep what matters. It is never summarised.",
     default: '250000',
     choices: [
       { value: '150000', label: '150k tokens' },
       { value: '250000', label: '250k tokens' },
       { value: '500000', label: '500k tokens' },
       { value: 'model', label: "The model's whole window" },
+    ],
+  },
+  {
+    key: 'builder_context',
+    group: 'agent-context',
+    label: "Builder's context",
+    detail: "How much a builder's session holds before Helm has it save a short note and continues its task in a fresh session (its brief, the note, its worklist, its worktree as it is). Every call re-reads the whole context, so a smaller one costs far fewer tokens. Builders see their context after each turn and may restart sooner themselves; this is the backstop.",
+    default: '300000',
+    choices: [
+      { value: '150000', label: '150k tokens' },
+      { value: '200000', label: '200k tokens' },
+      { value: '300000', label: '300k tokens' },
+      { value: 'model', label: 'No restart' },
     ],
   },
   {
@@ -120,7 +136,7 @@ export const SETTINGS: SettingDef[] = [
     key: 'brevity',
     group: 'agent-context',
     label: 'Short replies',
-    detail: 'Reports, review requests, questions and the director\'s replies are kept short: an agent over the budget (about 600 characters for a report, 500 for a reply) is asked once to cut it, and gives more only when asked. Off: no budget.',
+    detail: 'Agents are told to keep reports, questions and the director\'s replies short: lead with the answer, a few bullets, more only when asked. Guidance only; nothing is cut or sent back. Off: no such guidance.',
     default: true,
   },
   {
@@ -177,11 +193,56 @@ export const SETTINGS: SettingDef[] = [
     default: true,
   },
   {
+    key: 'host_transfer_cap',
+    group: 'builds',
+    label: 'Host transfer speed',
+    detail: "How much of a host's measured link Helm's code and output transfers may use, so they never crowd your own use of the network. They are sent at low priority (DSCP CS1) as well.",
+    default: '60',
+    choices: [
+      { value: '30', label: '30% of the link' },
+      { value: '60', label: '60% of the link' },
+      { value: '80', label: '80% of the link' },
+      { value: '100', label: 'No cap' },
+    ],
+  },
+  {
     key: 'shared_target',
     group: 'builds',
     label: 'One Rust build folder for all work trees',
     detail: 'On this machine, every work tree of the project builds into one target folder next to them (CARGO_TARGET_DIR), so dependencies compile once. Binaries move from ./target to that folder, the first build after turning it on is a full one, and builds in two work trees take turns. Off: one target folder per work tree.',
     default: false,
+  },
+  {
+    key: 'compile_cache',
+    group: 'builds',
+    label: 'Shared compile cache',
+    detail: "Rust builds in this project's work trees and host workspaces go through sccache, one cache per machine, so a new task reuses what earlier builds compiled instead of starting from scratch. Each work tree keeps its own target folder. Needs sccache on the machine: the Hosts page says where it is missing. Off: no cache.",
+    default: true,
+  },
+  {
+    key: 'site_max_mb',
+    group: 'builds',
+    label: 'Site size cap',
+    detail: 'The largest folder an agent may publish as a hosted site (publish_site). A bigger one is refused.',
+    default: '200',
+    choices: [
+      { value: '50', label: '50 MB' },
+      { value: '200', label: '200 MB' },
+      { value: '500', label: '500 MB' },
+      { value: '1000', label: '1 GB' },
+    ],
+  },
+  {
+    key: 'site_keep_days',
+    group: 'builds',
+    label: 'Site versions kept',
+    detail: 'Each hosted site keeps its last 5 versions, and of those only the ones published within this time; the newest is always kept.',
+    default: '30',
+    choices: [
+      { value: '7', label: '7 days' },
+      { value: '30', label: '30 days' },
+      { value: '90', label: '90 days' },
+    ],
   },
   {
     key: 'discussion_revisit_days',
@@ -206,6 +267,31 @@ export const SETTINGS: SettingDef[] = [
       { value: 'nothing', label: 'Nothing' },
       { value: 'release', label: 'Move branch release' },
     ],
+  },
+  {
+    key: 'haiku_checks',
+    group: 'haiku',
+    label: 'Haiku checks',
+    detail: 'Haiku 5.5 tags your messages (correction, repeat, brush-off) and runs the other quick checks; Telemetry shows what each kind decided, how often it was right and what it cost. Off: no Haiku call is made for this project.',
+    default: true,
+  },
+  {
+    key: 'builder_model',
+    group: 'models',
+    label: 'Builder model',
+    detail: "The model new builders run on, unless a task names its own. GPT builders get the same brief, Helm's tools, permission rules and checks.",
+    default: 'claude',
+    choices: [
+      { value: 'claude', label: 'Claude' },
+      { value: 'gpt', label: 'GPT' },
+    ],
+  },
+  {
+    key: 'gpt_fallback',
+    group: 'models',
+    label: 'GPT when Claude runs out',
+    detail: 'When Claude reports its usage limit, new builders start on GPT and a builder the limit stopped continues on GPT from its brief and note. New builders go back to Claude once its limit resets.',
+    default: true,
   },
 ];
 
@@ -252,7 +338,7 @@ export function setSetting(projectId: string, key: string, value: boolean | stri
 
 /** What Setup draws: the groups, each with its settings and their current values. `all`: also those Setup › Team edits. */
 export function settingsView(projectId: string, all = false) {
-  const groups = all ? [...SETTING_GROUPS, { id: 'team', title: 'Team', description: '' }] : SETTING_GROUPS;
+  const groups = (all ? [...SETTING_GROUPS, { id: 'team', title: 'Team', description: '' }] : SETTING_GROUPS).filter((g) => g.id !== 'models' || gptAvailable());
   return groups.map((g) => ({
     ...g,
     settings: SETTINGS.filter((s) => s.group === g.id).map((s) => ({ ...s, value: s.choices ? getChoice(projectId, s.key) : getSetting(projectId, s.key) })),

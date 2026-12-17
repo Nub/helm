@@ -5,6 +5,7 @@ import { all, get, now, run } from './db.ts';
 import type { Row } from './db.ts';
 import { getProject } from './store.ts';
 import { clockText } from './clock.ts';
+import { refusal } from './disk.ts';
 
 /**
  * Checks run once. A project declares its checks (set_checks, the director): quick (what an agent runs while working)
@@ -16,7 +17,7 @@ import { clockText } from './clock.ts';
  */
 
 export type Check = { name: string; command: string };
-export type Declared = { quick: Check[]; full: Check[]; minutes: number | null };
+export type Declared = { quick: Check[]; full: Check[]; minutes: number | null; diskPattern?: string | null };
 
 /** One check may run at most this long before it counts as failed. */
 export const CHECK_TIMEOUT_MS = 40 * 60_000;
@@ -25,18 +26,25 @@ export const STALE_RUN_MS = 3 * 60 * 60_000;
 
 export function declaredChecks(projectId: string): Declared {
   const r = get('SELECT * FROM project_checks WHERE project_id = ?', projectId);
-  return r ? { quick: JSON.parse(r.quick), full: JSON.parse(r.full), minutes: r.minutes ?? null } : { quick: [], full: [], minutes: null };
+  return r ? { quick: JSON.parse(r.quick), full: JSON.parse(r.full), minutes: r.minutes ?? null, diskPattern: r.disk_pattern ?? null } : { quick: [], full: [], minutes: null };
 }
 
 /** The director declares the checks. Returns an error, or null. */
 export function setChecks(projectId: string, d: Declared): string | null {
+  if (d.diskPattern?.trim()) {
+    try {
+      new RegExp(d.diskPattern);
+    } catch {
+      return 'disk_pattern is not a valid regular expression.';
+    }
+  }
   for (const c of [...d.quick, ...d.full]) {
     if (!c.name?.trim() || !c.command?.trim()) return 'Each check needs a name and a command.';
   }
   if (!d.full.length) return 'Give at least one full check.';
   run(
-    'INSERT OR REPLACE INTO project_checks (project_id, quick, full, minutes, updated_at) VALUES (?, ?, ?, ?, ?)',
-    projectId, JSON.stringify(d.quick), JSON.stringify(d.full), d.minutes ?? null, now(),
+    'INSERT OR REPLACE INTO project_checks (project_id, quick, full, minutes, disk_pattern, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    projectId, JSON.stringify(d.quick), JSON.stringify(d.full), d.minutes ?? null, d.diskPattern?.trim() || null, now(),
   );
   return null;
 }
@@ -76,6 +84,8 @@ export function runLine(r: Row): string {
   const mins = r.finished_at ? Math.max(1, Math.round((r.finished_at - r.started_at) / 60000)) : 0;
   if (r.status === 'passed') return `Checks passed on ${c} (${mins} min, ${clockText(r.finished_at)}).`;
   const out = r.output ? `\nLast output:\n${String(r.output).slice(-1500)}` : '';
+  // The command did not start for lack of disk: nothing was checked, no task is blamed; it is tried again.
+  if (r.status === 'not_run') return `Checks not run: low disk on ${c} (${clockText(r.finished_at)}). Nothing was checked; run_checks tries this commit again once space is free.${out}`;
   // The command never ran (not found, not executable): nothing was checked, so no task is blamed.
   if (r.status === 'unstartable') return `Checks could not start on ${c}: "${r.failed_check}" did not run (${clockText(r.finished_at)}). Nothing was checked; fix the command or what it needs (set_checks).${out}`;
   return `Checks failed on ${c} at "${r.failed_check}" (${clockText(r.finished_at)}).${sinceText(r.since_tasks)}${out}`;
@@ -88,6 +98,21 @@ export const checksNote = (r: Row) =>
 /** Whether a check's result means its command never started: exit 126/127 (bash: not executable, not found). */
 export const couldNotStart = (r: { code: number; output: string }) =>
   r.code === 127 || r.code === 126 || (r.code !== 0 && /: command not found\s*$/m.test(r.output.split('\n').slice(-3).join('\n')));
+
+/** What a project's own guard, or the system, prints when a command is not started for lack of disk. */
+export const DISK_OUTPUT = /No space left on device|\bENOSPC\b|not starting[^\n]*(free space|disk)|(free space|disk)[^\n]*not starting|low disk|disk is nearly full/i;
+
+/** Whether a failed check's output says it did not start because of disk: the default pattern, or the project's own (set_checks disk_pattern). */
+export function noDisk(output: string, pattern?: string | null): boolean {
+  const tail = String(output ?? '').slice(-2000);
+  if (DISK_OUTPUT.test(tail)) return true;
+  if (!pattern) return false;
+  try {
+    return new RegExp(pattern, 'i').test(tail);
+  } catch {
+    return false;
+  }
+}
 
 /** The latest run for a project, or for one commit. */
 export const latestRun = (projectId: string, commit?: string): Row | undefined =>
@@ -137,25 +162,29 @@ export async function startChecks(projectId: string, done: (r: Row) => void): Pr
   const commit = await head(project.path);
   if (!commit) return { text: 'The project folder is not a git repository with a commit.', started: false };
   const stored = latestRun(projectId, commit);
-  if (stored && (stored.status !== 'running' || now() - stored.started_at < STALE_RUN_MS)) {
+  if (stored && stored.status !== 'not_run' && (stored.status !== 'running' || now() - stored.started_at < STALE_RUN_MS)) {
     return { text: `${runLine(asRow(stored)!)} ${stored.status === 'running' ? 'You will be told when it ends.' : 'This commit was already checked; nothing was run.'}`, started: false };
   }
   const id = Number(run("INSERT INTO check_runs (project_id, commit_sha, status, started_at) VALUES (?, ?, 'running', ?)", projectId, commit, now()).lastInsertRowid);
   void (async () => {
-    let failed: { name: string; output: string; start: boolean } | null = null;
-    for (const c of d.full) {
+    let failed: { name: string; output: string; start: boolean; disk: boolean } | null = null;
+    // Helm's own low-disk line: no check is started on a nearly full disk.
+    const full = refusal('the checks', project.name);
+    if (full) failed = { name: d.full[0].name, output: full, start: false, disk: true };
+    for (const c of failed ? [] : d.full) {
       const r = await runCommand(c.command, project.path);
       if (r.code !== 0) {
-        failed = { name: c.name, output: r.output, start: couldNotStart(r) };
+        const disk = noDisk(r.output, d.diskPattern);
+        failed = { name: c.name, output: r.output, start: !disk && couldNotStart(r), disk };
         break;
       }
     }
     // The tasks since the last good run; with none ever, none are named (marked so the note can say why).
     const lastGood = get("SELECT started_at FROM check_runs WHERE project_id = ? AND status = 'passed' ORDER BY id DESC LIMIT 1", projectId);
-    const since = !failed || failed.start ? [] : lastGood ? all("SELECT id FROM tasks WHERE project_id = ? AND kind = 'task' AND state = 'done' AND finished_at >= ? ORDER BY finished_at", projectId, lastGood.started_at).map((t) => t.id as string) : { no_good_run: true };
+    const since = !failed || failed.start || failed.disk ? [] : lastGood ? all("SELECT id FROM tasks WHERE project_id = ? AND kind = 'task' AND state = 'done' AND finished_at >= ? ORDER BY finished_at", projectId, lastGood.started_at).map((t) => t.id as string) : { no_good_run: true };
     run(
       'UPDATE check_runs SET status = ?, failed_check = ?, output = ?, since_tasks = ?, finished_at = ? WHERE id = ?',
-      failed ? (failed.start ? 'unstartable' : 'failed') : 'passed', failed?.name ?? null, failed ? failed.output.slice(-4000) : '', JSON.stringify(since), now(), id,
+      failed ? (failed.disk ? 'not_run' : failed.start ? 'unstartable' : 'failed') : 'passed', failed?.name ?? null, failed ? failed.output.slice(-4000) : '', JSON.stringify(since), now(), id,
     );
     done(asRow(get('SELECT * FROM check_runs WHERE id = ?', id))!);
   })().catch((err) => {

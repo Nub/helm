@@ -1,19 +1,18 @@
 import type { ProjectState } from './api';
-import { DiscussionsPage } from './discussions';
 import { needsResponse } from './needs';
+import { RecurringList } from './recurring';
 import { TasksSection } from './tasks';
 import { Chips, go } from './ui';
 
 /**
- * Work: the project's tasks and discussions on one page, with a filter. The old Tasks and Discussions pages are
- * filters of it (their routes still land here); a task's or discussion's own page is unchanged.
+ * Work: the project's tasks, with a filter. The old Tasks page is a filter of it (its routes still land here); a
+ * task's own page is unchanged. Discussions have their own page (discussions.tsx); Needs response still lists the
+ * ones waiting on the user.
  */
-export type WorkFilter = 'all' | 'tasks' | 'discussions' | 'needs';
+export type WorkFilter = 'all' | 'needs';
 
-export function workFilter(tab: string, sub?: string): WorkFilter {
-  if (tab === 'tasks') return sub === 'needs' ? 'needs' : 'tasks';
-  if (tab === 'discussions') return 'discussions';
-  return sub === 'tasks' || sub === 'discussions' || sub === 'needs' ? sub : 'all';
+export function workFilter(sub?: string): WorkFilter {
+  return sub === 'needs' ? 'needs' : 'all';
 }
 
 export function WorkPage({ s, filter, recent = false }: { s: ProjectState; filter: WorkFilter; recent?: boolean }) {
@@ -29,15 +28,13 @@ export function WorkPage({ s, filter, recent = false }: { s: ProjectState; filte
           onChange={(f) => go('p', pid, 'work', f)}
           options={[
             { id: 'all', label: 'All' },
-            { id: 'tasks', label: 'Tasks' },
-            { id: 'discussions', label: 'Discussions' },
             { id: 'needs', label: 'Needs response', count: needs },
           ]}
         />
       </div>
-      {(filter === 'all' || filter === 'tasks') && <TasksSection key={`t-${filter}-${recent}`} s={s} page initialSort={recent ? 'updated' : 'queue'} embedded />}
+      {filter === 'all' && <TasksSection key={`t-${recent}`} s={s} page initialSort={recent ? 'updated' : 'queue'} embedded />}
+      {filter === 'all' && <RecurringList pid={pid} />}
       {filter === 'needs' && <TasksSection key="needs" s={s} page initialSort="needs" embedded />}
-      {(filter === 'all' || filter === 'discussions') && <DiscussionsPage s={s} embedded />}
     </section>
   );
 }

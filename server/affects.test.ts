@@ -31,8 +31,9 @@ function setup(path = SCRATCH) {
   const director = runtime.rootAgent(project);
   const structure = defaultStructure();
   const role = structure.roles.find((r) => r.id !== structure.root && !r.canSpawn.length)!;
-  const running = (title: string, description = '') => {
+  const running = (title: string, description = '', touches: string[] = []) => {
     const t = tasks.createTask(id, { title, description, state: 'active', origin: 'user' } as any, USER);
+    db.run('UPDATE tasks SET touches = ? WHERE id = ?', JSON.stringify(touches), t.id);
     const a = runtime.createAgent(project, director, role, `${title} engineer`, 'Build it.');
     db.run('UPDATE agents SET task_id = ? WHERE id = ?', t.id, a.id);
     db.run('UPDATE tasks SET driver_agent_id = ? WHERE id = ?', a.id, t.id);
@@ -56,14 +57,14 @@ test('paths a description names', () => {
   assert.deepEqual(aff.namedPaths('Change `server/tools.ts` and web/src/ plus styles.css, see https://x.org/a.'), ['server/tools.ts', 'web/src/', 'styles.css']);
 });
 
-test('the same Spec entry: listed with create_task, told by message_agent, one line in both threads', async () => {
+test('the same Spec entry and files: listed with create_task, told by message_agent, one line in both threads', async () => {
   const { project, running, call } = setup();
   const doc = docId(project.id);
-  const b = running('Exporter speed');
+  const b = running('Exporter speed', '', ['server/export.ts']);
   db.run("INSERT INTO doc_links (doc_id, task_id, relation, created_at) VALUES (?, ?, 'implements', ?)", doc, b.task.id, db.now());
-  running('Login colours');
-  const res = await call('create_task', { title: 'Exporter format option', description: 'Add a format flag.', state: 'planning', doc });
-  assert.match(res.text, new RegExp(`May affect running work:\\n- \\[\\[${b.task.id}\\]\\] \\(Exporter speed engineer, shares Spec entry \\[\\[${doc}\\]\\]\\)`));
+  running('Login colours', '', ['web/src/login.tsx']);
+  const res = await call('create_task', { title: 'Exporter format option', description: 'Add a format flag.', state: 'planning', doc, touches: ['server/export*.ts'] });
+  assert.match(res.text, new RegExp(`May affect running work:\\n- \\[\\[${b.task.id}\\]\\] \\(Exporter speed engineer, shares Spec entry \\[\\[${doc}\\]\\]; both touch server/export.ts\\)`));
   assert.ok(!res.text.includes('Login colours'));
   const t = db.get("SELECT id FROM tasks WHERE title = 'Exporter format option'")!.id;
   // A message that does not name the new task (answering its review, say) does not count.
@@ -99,11 +100,29 @@ test('the same files: a path the new task names against what the running task ch
   assert.match(res.text, new RegExp(`\\[\\[${b.task.id}\\]\\] \\(Quota warnings engineer, both touch server/tools.ts\\)`));
 });
 
+test('no shared files: Helm records it in both threads itself and the director is not asked', async () => {
+  const { project, director, running, call } = setup();
+  const doc = docId(project.id);
+  const b = running('Exporter speed', '', ['server/export.ts']);
+  db.run("INSERT INTO doc_links (doc_id, task_id, relation, created_at) VALUES (?, ?, 'implements', ?)", doc, b.task.id, db.now());
+  const res = await call('create_task', { title: 'Exporter docs', description: 'Document the exporter. Related past work: none found.', state: 'planning', doc, touches: ['docs/export.md'] });
+  assert.ok(!res.text.includes('May affect running work'), res.text);
+  const t = db.get("SELECT id FROM tasks WHERE title = 'Exporter docs'")?.id; assert.ok(t, res.text);
+  const pair = db.get('SELECT * FROM affect_pairs WHERE task_id = ? AND affected_id = ?', t, b.task.id)!;
+  assert.equal(pair.how, 'auto');
+  assert.ok(pair.answered_at);
+  for (const id of [t, b.task.id]) assert.match(thread(id), /No shared files: .*Helm did not pass it on\./);
+  assert.equal(aff.affectsNote(director), null);
+  // Not recorded twice when the task changes.
+  await call('update_task', { task: t, description: 'Document the exporter flags. Related past work: none found.' });
+  assert.equal((thread(b.task.id).match(/No shared files/g) ?? []).length, 1);
+});
+
 test('similar work by search; at most five; affects_ack; the note once more, never a third time; the switch', async () => {
   const { project, director, running, call } = setup();
-  const many = Array.from({ length: 7 }, (_, i) => running(`Kestrel sync retry ${i}`, 'Kestrel sync retries after a timeout.'));
-  const res = await call('create_task', { title: 'Kestrel sync timeout', description: 'Kestrel sync retries too long after a timeout. Related past work: the running retry tasks.', state: 'planning' });
-  const listed = [...res.text.matchAll(/^- \[\[(task_[0-9a-f]+)\]\] \(.*, similar\)$/gm)].map((m) => m[1]);
+  const many = Array.from({ length: 7 }, (_, i) => running(`Kestrel sync retry ${i}`, 'Kestrel sync retries after a timeout.', ['server/kestrel/']));
+  const res = await call('create_task', { title: 'Kestrel sync timeout', description: 'Kestrel sync retries too long after a timeout. Related past work: the running retry tasks.', state: 'planning', touches: ['server/kestrel/sync.ts'] });
+  const listed = [...res.text.matchAll(/^- \[\[(task_[0-9a-f]+)\]\] \(.*, (?:similar|both touch server\/kestrel\/sync\.ts)\)$/gm)].map((m) => m[1]);
   assert.equal(listed.length, aff.AFFECTS_MAX);
   const t = db.get("SELECT id FROM tasks WHERE title = 'Kestrel sync timeout'")!.id;
   // One acknowledged with a reason.

@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 // What it plays, by the text of the message it gets:
 //   director: "DEMO ..."  creates an active task for a builder (the engineer below), logs a decision.
 //             "PLAN ..."  creates a planning task and asks the user a question.
+//             "LONG ..."  posts a long thread post and gives a long reply (no brevity note or refusal follows).
 //             "FAIL ..."  creates a task whose builder stops with an error after one step: a usage limit,
 //                         or with "FAIL crash" its process exits with code 1 (agents that stop with an error).
 //             "ASK-PERMISSION ..."  asks to run a Bash command and waits for the permission answer.
@@ -34,6 +35,21 @@ import { createInterface } from 'node:readline';
 //                         machine and the project's host "buildbox": add it first).
 //             "CONTEXT": a turn whose context is 85% full; Helm's save note gets note_knowledge and log_journal, then the
 //                         context is summarised (the PreCompact hook, compact_boundary), and Helm's two-line note follows.
+//             "HOSTJOB": two scheduled tasks, a builder each, both needing this machine's heavy slot (HELM_RESOURCE=heavy):
+//                         the first runs a render with HELM-PROGRESS lines; the second's command is parked, ends its turn,
+//                         and Helm runs it itself when the slot frees, then wakes it with the result (hostjobs.ts).
+//             "RESTART": a render holding the heavy slot, and a builder whose parked suite waits behind it while its context
+//                         crosses the builder window: note, fresh session, then the suite's result wakes it (contextsave.ts).
+//             "FRESH": one scheduled task whose builder reads a large file: Helm's PostToolUse hook adds the meter line to
+//                         that result, the builder calls fresh_context with its note, and its fresh session (brief, note,
+//                         worklist) finishes the task (meter.ts, contextsave.ts). Log lines fresh-meter, fresh-chosen,
+//                         fresh-session, fresh-complete.
+//             "BASELINE": declares a perf baseline (set_baseline) and schedules one task; its builder asks get_baseline
+//                         (Helm measures it once on this machine), is woken with the result, asks again and gets the
+//                         stored result without anything run (baselines.ts). Log lines baseline-first, baseline-second.
+//             "RULES": declares a command rule and a finish rule (set_rule) and schedules one task; its builder's
+//                         `npm test` is refused at the command gate, its complete_task is refused until it posts a chart
+//                         (rulestore.ts, rules.ts). Log lines rules-command, rules-finish, rules-complete.
 //             "QUEUE5": five small scheduled tasks; Helm starts a builder for each, "builders at once" at a time.
 //   engineer: (the builder of DEMO's task) works a five-step worklist with transcript tool calls, posts a preview,
 //             completes the task; honours interjections and PAUSE between steps.
@@ -82,11 +98,13 @@ const msgBase = () => ({ parent_tool_use_id: null, session_id: session, uuid: uu
 /** One tool call as the transcript sees it; helm tools really run. */
 async function tool(name, input, result = 'ok') {
   const id = `toolu_${uuid().slice(0, 12)}`;
-  out({ type: 'assistant', message: { id: `msg_${uuid()}`, type: 'message', role: 'assistant', model: 'fake', content: [{ type: 'tool_use', id, name, input }], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, ...msgBase() });
+  out({ type: 'assistant', message: { id: `msg_${uuid()}`, type: 'message', role: 'assistant', model: 'fake', content: [{ type: 'tool_use', id, name, input }], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1, ...(ctxNow ? { cache_read_input_tokens: ctxNow } : {}) } }, ...msgBase() });
   const text = name.startsWith('mcp__helm__') ? await mcp(name.slice('mcp__helm__'.length), input) : result;
   out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text }] }, ...msgBase() });
   return text;
 }
+// The context the next calls report (the RESTART run crosses the builder window with it).
+let ctxNow = 0;
 /** A builder's brief (its first message): its "## Done when" items are ticked before complete_task, as the gates ask. */
 let briefText = '';
 const doneWhen = (text) => {
@@ -163,7 +181,7 @@ async function contextRun(text) {
   if (/kind="context">Your context is/.test(text)) {
     log('context-save', text.slice(0, 120).replace(/\n/g, ' '));
     await H('note_knowledge', { topic: 'Pitfalls', title: 'The exporter needs UTF-8 input', text: 'Feed it UTF-8; Latin-1 files come out garbled.' });
-    await H('log_journal', { kind: 'decision', title: 'Keep the old export flag one more release', body: 'Scripts still use it.' });
+    await H('log_journal', { kind: 'note', title: 'Keep the old export flag one more release', body: 'Scripts still use it.' });
     // Claude summarises: the PreCompact hook first, then the boundary.
     for (const m of initHooks.PreCompact ?? []) for (const cb of m.hookCallbackIds ?? []) await ask({ subtype: 'hook_callback', callback_id: cb, input: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: null, session_id: session, cwd: process.cwd(), transcript_path: '' } });
     out({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 176000, post_tokens: 18000 }, uuid: uuid(), session_id: session });
@@ -219,6 +237,14 @@ async function director(text) {
     out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: behavior === 'allow' ? '(removed build/)' : 'Permission denied', is_error: behavior !== 'allow' }] }, ...msgBase() });
     return `Permission answer: ${behavior}.`;
   }
+  if (/\bLONG\b/.test(text) && !/<agent-report/.test(text)) {
+    // A long thread post and a long reply: brevity is guidance only, so neither is refused nor sent back for a rewrite.
+    const longText = Array.from({ length: 30 }, (_, i) => `- Point ${i + 1}: what was found, with the evidence behind it and what it means for the plan.`).join('\n');
+    const made = await H('create_task', { title: 'Write up the findings', description: '## Features\n- A write-up.\n\n## Done when\n1. Posted.\n\nRelated past work: none found.', state: 'waiting' });
+    const task = /(?:id |\[\[)(task_[a-z0-9]+)/.exec(made)?.[1];
+    log('long-post', await H('task_post', { task, message: longText }));
+    return `The full findings, as you asked:\n${longText}`;
+  }
   if (/PLAN/.test(text) && !/<agent-report/.test(text)) {
     const made = await H('create_task', { title: 'Remember the last project opened on each device', description: '## Plan\n\n1. Store the last project id per device in local storage when a project page opens.\n2. On launch, open it instead of the project list, unless the link names another page.\n3. A "All projects" link stays one tap away.\n\n**Done when:** reopening the app on the phone lands on the project used last, checked at 390 px.\n\nRelated past work: none found.', state: 'planning' });
     const task = /(?:id |\[\[)(task_[a-z0-9]+)/.exec(made)?.[1];
@@ -226,9 +252,38 @@ async function director(text) {
     await H('ask_user', { title: 'Per device or per account?', question: 'Should the last project be remembered per device (phone and desktop each their own), or shared across devices?', options: [{ label: 'Per device' }, { label: 'Shared' }], recommendation: 'Per device: the phone and the desk are used for different things.', task });
     return `Planned ${task}.`;
   }
+  if (/HANG/.test(text) && !/<agent-report/.test(text)) {
+    const task = await queueWork({ title: 'Cache the parsed levels', description: 'Keep parsed levels in memory between loads.', state: 'active', check: 'npm test -- cache', parallel_reason: 'Separate from other work.', touches: ['src/cache.ts'] }, 'FAKE-ENGINEER-HANG');
+    return `Started ${task}; Helm starts its builder.`;
+  }
   if (/FAIL/.test(text) && !/<agent-report/.test(text)) {
     const task = await queueWork({ title: 'Speed up the level loader', description: 'Load levels in the background so the menu stays responsive.', state: 'active', check: 'npm run profile', parallel_reason: 'Separate from other work.', touches: ['src/loader.ts'] }, `FAKE-ENGINEER-FAIL${/crash/i.test(text) ? '-CRASH' : ''}`);
     return `Started ${task}; Helm starts its builder.`;
+  }
+  if (/BASELINE:/.test(text) && !/<agent-report|<helm-note kind="baseline"/.test(text)) {
+    await H('set_baseline', { name: 'demo-perf', kind: 'perf', command: 'echo BASELINE fps 120 fps; echo BASELINE frame_ms 8.3 ms', runs: 2 });
+    await queueWork({ title: 'Compare the loader against main', description: 'BASE: compare against main\'s perf baseline.', state: 'scheduled', check: 'get_baseline twice', touches: ['bench/'] }, 'FAKE-BUILDER BASELINE');
+    return 'Declared demo-perf; queued one task.';
+  }
+  if (/RULES:/.test(text) && !/<agent-report/.test(text)) {
+    await H('set_rule', { name: 'no-full-suite', kind: 'command', pattern: '^npm test\\b', reason: 'builders kept running the full suite', message: "Run only your task's check; the director runs the full suite once per batch." });
+    await H('set_rule', { name: 'notes-chart', kind: 'finish', paths: ['notes.txt'], needs: 'preview', need: 'chart', reason: 'notes changes shipped without their chart', message: 'Post the notes chart (post_preview kind chart) first.' });
+    await queueWork({ title: 'Update the notes', description: 'RULE: change notes.txt.', state: 'scheduled', check: 'grep y notes.txt', touches: ['notes.txt'] }, 'FAKE-BUILDER RULES');
+    return 'Declared two rules; queued one task.';
+  }
+  if (/\bFRESH\b/.test(text) && !/<agent-report/.test(text)) {
+    await queueWork({ title: 'Port the importer', description: 'A builder that reads a large file, sees the meter and chooses a fresh session.', state: 'scheduled', check: 'cat importer-wip.txt', touches: ['importer/'] }, 'FAKE-BUILDER FRESH');
+    return 'Queued one; Helm starts its builder.';
+  }
+  if (/RESTART/.test(text) && !/<agent-report/.test(text)) {
+    await queueWork({ title: 'Render the level pictures', description: 'JOB-A: render every level on this machine.', state: 'scheduled', check: 'ls renders', touches: ['renders/'] }, 'FAKE-BUILDER HOSTJOB');
+    await queueWork({ title: 'Port the exporter', description: 'A long task whose builder crosses its context window while its suite waits for the heavy slot.', state: 'scheduled', check: 'ls suite', touches: ['suite/'] }, 'FAKE-BUILDER RESTART');
+    return 'Queued two; Helm starts their builders.';
+  }
+  if (/HOSTJOB/.test(text) && !/<agent-report/.test(text)) {
+    await queueWork({ title: 'Render the level pictures', description: 'JOB-A: render every level on this machine.', state: 'scheduled', check: 'ls renders', touches: ['renders/'] }, 'FAKE-BUILDER HOSTJOB');
+    await queueWork({ title: 'Run the integration suite', description: 'JOB-B: the integration suite, which needs the heavy slot too.', state: 'scheduled', check: 'ls suite', touches: ['suite/'] }, 'FAKE-BUILDER HOSTJOB');
+    return 'Queued two; Helm starts their builders.';
   }
   if (/WAITS/.test(text) && !/<agent-report/.test(text)) {
     const specs = [
@@ -248,6 +303,10 @@ async function director(text) {
     for (const sp of specs) await queueWork({ title: sp.title, description: sp.description, state: 'scheduled', touches: [sp.file] }, `FAKE-BUILDER FANOUT file=${sp.file}`);
     return 'Queued four; Helm starts their builders.';
   }
+  if (/IDLE-BUILDER/.test(text) && !/<agent-report/.test(text)) {
+    const task = await queueWork({ title: 'Tidy the notes', description: 'IDLE: three steps; the builder stops after the first.', state: 'active', check: 'grep y notes.txt', parallel_reason: 'Separate from other work.', touches: ['notes-idle.txt'] }, 'FAKE-BUILDER IDLE');
+    return `Started ${task}; Helm starts its builder.`;
+  }
   if (/QUEUE5/.test(text) && !/<agent-report/.test(text)) {
     for (let i = 1; i <= 5; i++) await queueWork({ title: `Small change ${i}`, description: `Change line ${i} of the notes file.`, state: 'scheduled', check: `grep line${i} notes.txt`, touches: [`notes-line${i}.txt`] }, 'FAKE-BUILDER');
     return 'Queued five; Helm starts their builders.';
@@ -262,7 +321,9 @@ async function director(text) {
     const task = await queueWork({ title: 'Show a clear error when sign-in fails', description: 'When the passphrase is wrong, say so under the field instead of reloading.\n\nDone when: the message shows, tests pass, and a screenshot is posted.', state: 'active', check: 'npm test -- login and a 390 px screenshot', parallel_reason: 'Separate from other work.', touches: ['web/src/login.tsx'] }, 'FAKE-ENGINEER');
     await H('update_task', { task, status_summary: 'Starting: Helm starts a builder on it. First the failing test, then the form change.' });
     save({ task });
-    await H('log_journal', { kind: 'decision', title: 'Show sign-in errors inline, not as a reload', body: 'Keeps the typed passphrase.', task });
+    // A Helm from before fresh builders (live-update.check.sh's pre-split build) starts none: the director spawns one.
+    if (preFresh) await H('spawn_agent', { role: 'engineer', name: 'Login engineer', task: `FAKE-ENGINEER task=${task}`, for_task: task });
+    await H('log_journal', { kind: 'note', title: 'Show sign-in errors inline, not as a reload', body: 'Keeps the typed passphrase.', task });
     return `Started ${task}.`;
   }
   return 'Noted.';
@@ -391,6 +452,28 @@ async function failing(text) {
   throw Object.assign(new Error(limit), { isError: true });
 }
 
+/**
+ * The HANG run's builder: one step, then silent mid-turn (no events) until it is interrupted, as a hung agent looks to
+ * Helm's watchdog. Its next turn (Helm's poke note) reports where it is and finishes.
+ */
+async function hangingEngineer(text) {
+  if (/kind="watchdog"/.test(text)) {
+    log('poked', text.slice(0, 160).replace(/\n/g, ' '));
+    await H('report_status', { status: 'Poked: picking up where I stopped' });
+    await tool('Bash', { command: 'npm test -- cache', description: 'Run the cache tests' }, 'All 6 tests passed.');
+    await H('worklist_update', { updates: [{ item: 1, state: 'done' }, { item: 2, state: 'done' }] });
+    await H('complete_task', { summary: 'Levels are cached between loads; tests pass.', nothing_to_record: true });
+    return 'Done after the poke.';
+  }
+  await H('worklist_set', { items: [{ text: 'Cache parsed levels', state: 'doing' }, { text: 'Run the cache tests' }] });
+  await tool('Read', { file_path: '/srv/demo/src/cache.ts' });
+  stopped = false;
+  log('hanging');
+  while (!stopped) await new Promise((r) => setTimeout(r, 200));
+  log('hang-interrupted');
+  return 'Stopped.';
+}
+
 /** A worker that changes one input in a worktree, merges it, and answers complete_task's dashboard ask. */
 async function dashEngineer(text) {
   const task = briefTask(text);
@@ -427,14 +510,43 @@ async function dashEngineer(text) {
 
 /** One small queued task: a step, the check, complete_task. Helm's own brief ("Your next task: …") works too. */
 async function queueBuilder(text) {
+  if (/<helm-note kind="restart">/.test(text) && /FAKE-BUILDER FRESH/.test(text)) return freshAfter(text);
+  if (/<helm-note kind="restart">/.test(text)) return restartFresh(text);
+  if (/FAKE-BUILDER FRESH/.test(text)) return freshBuilder(text);
+  if (/kind="context">Your context holds/.test(text)) return restartNote(text);
+  if (/FAKE-BUILDER RESTART/.test(text)) return restartBuilder(text);
   if (/FAKE-BUILDER WAITS/.test(text)) return waitsBuilder(text);
   if (/FAKE-BUILDER FANOUT/.test(text)) return fanBuilder(text);
+  if (/FAKE-BUILDER HOSTJOB/.test(text)) return hostJobBuilder(text);
+  if (/FAKE-BUILDER BASELINE/.test(text)) return baselineBuilder();
+  if (/FAKE-BUILDER RULES/.test(text)) return rulesBuilder();
+  if (/<helm-note kind="baseline">/.test(text)) return baselineWoken(text);
+  if (/<helm-note kind="job">/.test(text)) return jobWoken(text);
+  if (/FAKE-BUILDER IDLE/.test(text)) return idleBuilder(text);
+  if (/<helm-note kind="watchdog">[\s\S]*Next on your worklist/.test(text)) return idleWoken(text);
   const task = briefTask(text);
   await H('worklist_set', { items: [{ text: 'Make the change and run its check', state: 'doing' }] });
   await tool('Bash', { command: 'sed -i s/x/y/ notes.txt && grep y notes.txt', description: 'Change and check' }, 'y');
   await H('worklist_update', { updates: [{ item: 1, state: 'done' }] });
   await H('complete_task', { summary: `Changed it; check passed (${task}).`, nothing_to_record: true });
   return `Done (${task}).`;
+}
+
+/** The IDLE-BUILDER run's builder: a three-step worklist, one step done, then it ends its turn with nothing pending. */
+async function idleBuilder(text) {
+  save({ idleTask: briefTask(text) });
+  await H('worklist_set', { items: [{ text: 'Read the notes', state: 'done' }, { text: 'Change the notes' }, { text: 'Run the check' }] });
+  log('idle-stop', Date.now());
+  return 'Read the notes; stopping here.';
+}
+/** Woken by Helm's watchdog note (its next open item named): does the rest and finishes. */
+async function idleWoken(text) {
+  log('idle-woken', Date.now(), /Next on your worklist: "([^"]*)"/.exec(text)?.[1] ?? '');
+  await sh('echo y >> notes.txt && grep y notes.txt');
+  await H('worklist_update', { updates: [{ item: 2, state: 'done' }, { item: 3, state: 'done' }] });
+  const r = await H('complete_task', { summary: 'Changed the notes after Helm woke me; check passed.', nothing_to_record: true });
+  log('idle-complete', r.replace(/\n/g, ' ').slice(0, 160));
+  return 'Done.';
 }
 
 /** One short task for the tiers run: a step, then complete_task; says which task and run it was. */
@@ -449,16 +561,27 @@ async function tierEngineer(text) {
   return `Done (${task}, n=${n}).`;
 }
 
+let engineerStep = 0; // the first step of the engineer's worklist not yet done
 async function engineer(text) {
   const task = briefTask(text) ?? state().task;
   if (/FAKE-ENGINEER/.test(text)) save({ engineer: /You are (Builder \w+)/.exec(text)?.[1] ?? 'builder', task });
-  if (!/FAKE-ENGINEER/.test(text)) {
+  // Stop all, then resume (projectmode.ts): Helm's note says to continue, so it does, from the step it reached, and
+  // completes its task as a real builder would (else it sits idle driving an Active task, shown Working).
+  // Likewise after Helm restarted (an update, a stop and start: liveupdate.ts), in a fresh process: from the step saved.
+  const resumed = (/stopped all work in the project/.test(text) && /has now resumed it/.test(text)) || /<helm-note>Helm was [\s\S]*cut your turn short/.test(text);
+  if (resumed) stopped = false;
+  if (resumed && !engineerStep) engineerStep = state().engineerStep ?? 0;
+  if (!/FAKE-ENGINEER/.test(text) && !resumed) {
     // A follow-up from the director outside a run.
     await H('report_status', { status: /PAUSE/.test(text) ? 'Paused by the user' : 'Read the director’s note' });
     return /PAUSE/.test(text) ? 'Stopped as asked.' : 'Noted the change.';
   }
   const steps = ['Write a failing test for the wrong passphrase', 'Show the error under the field', 'Keep the typed passphrase', 'Screenshot at 390 px', 'Run typecheck and build'];
-  await H('worklist_set', { items: steps.map((t) => ({ text: t })) });
+  if (!resumed) {
+    engineerStep = 0;
+    save({ engineerStep });
+    await H('worklist_set', { items: steps.map((t) => ({ text: t })) });
+  }
   const script = [
     [['Read', { file_path: '/srv/demo/web/src/login.tsx' }], ['Grep', { pattern: 'passphrase', path: 'web/src' }], ['Write', { file_path: '/srv/demo/web/src/login.test.tsx' }], ['Bash', { command: 'npm test -- login', description: 'Run the login tests' }]],
     [['Edit', { file_path: '/srv/demo/web/src/login.tsx' }], ['Edit', { file_path: '/srv/demo/web/src/styles.css' }], ['Bash', { command: 'npm test -- login' }]],
@@ -466,7 +589,7 @@ async function engineer(text) {
     [['Bash', { command: 'chromium --headless --window-size=390,844 --screenshot=login.png http://localhost:9000' }], ['preview']],
     [['Bash', { command: 'npm run typecheck' }], ['Bash', { command: 'npm run build' }]],
   ];
-  for (let i = 0; i < steps.length; i++) {
+  for (let i = engineerStep; i < steps.length; i++) {
     if (stopped) break;
     await H('worklist_update', { updates: [{ item: i + 1, state: 'doing' }] });
     await H('report_status', { status: `${steps[i]}…` });
@@ -494,6 +617,8 @@ async function engineer(text) {
     }
     if (stopped) break;
     await H('worklist_update', { updates: [{ item: i + 1, state: 'done' }] });
+    engineerStep = i + 1;
+    save({ engineerStep });
   }
   if (stopped) return 'Stopped where I was, as the user asked.';
   // complete_task asks once for a project knowledge note first (server/knowledge.ts): this stand-in has none to record.
@@ -561,7 +686,7 @@ async function doPart(f) {
  * A shell command in the background as the CLI runs it: the call (through Helm's hook), the launch result, and
  * task_notification when it ends after `ms`. Returns null when Helm refused it, else { done }.
  */
-async function bashBackground(input, ms) {
+async function bashBackground(input, ms, outFile = '') {
   const id = `toolu_${uuid().slice(0, 12)}`;
   out({ type: 'assistant', message: { id: `msg_${uuid()}`, type: 'message', role: 'assistant', model: 'fake', content: [{ type: 'tool_use', id, name: 'Bash', input: { ...input, run_in_background: true } }], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, ...msgBase() });
   const denied = await preToolUse('Bash', { ...input, run_in_background: true }, id);
@@ -572,7 +697,7 @@ async function bashBackground(input, ms) {
   }
   const taskId = `b${uuid().slice(0, 8)}`;
   out({ type: 'system', subtype: 'task_started', task_id: taskId, tool_use_id: id, description: input.description, task_type: 'local_bash', is_backgrounded: true, uuid: uuid(), session_id: session });
-  out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'Command running in background.' }] }, ...msgBase() });
+  out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `Command running in background with ID: ${taskId}.${outFile ? ` Output is being written to: ${outFile}. You will be notified when it completes.` : ''}` }] }, ...msgBase() });
   log('bash-start', input.description, Date.now());
   const done = (async () => {
     await sleep(ms);
@@ -613,6 +738,168 @@ async function waitsBuilder(text) {
   return `Done (${task}).`;
 }
 
+/** The builder in the HOSTJOB run: A renders under an auto claim; B's command is parked and run by Helm later. */
+async function hostJobBuilder(text) {
+  const task = /\[\[(task_[0-9a-f]+)\]\]/.exec(text)?.[1] ?? /task=(task_[0-9a-f]+)/.exec(text)?.[1];
+  log('hostjob-task', task, /JOB-A/.test(text) ? 'A' : 'B', Date.now());
+  if (/JOB-A/.test(text)) {
+    await H('worklist_set', { items: [{ text: 'Render every level', state: 'doing' }] });
+    const outFile = join(DIR, `render-${uuid().slice(0, 8)}.output`);
+    writeFileSync(outFile, 'rendering\n');
+    const ms = Number(process.env.FAKE_JOB_MS || 120000);
+    const run = await bashBackground({ command: 'HELM_RESOURCE=heavy HELM_ESTIMATE_MIN=3 ./render-levels.sh', description: 'Render the level pictures' }, ms, outFile);
+    const levels = ['forest', 'cave', 'desert', 'tundra', 'castle', 'harbor'];
+    for (let i = 1; i <= levels.length && run; i++) {
+      appendFileSync(outFile, `HELM-PROGRESS ${i}/${levels.length} ${levels[i - 1]}\n`);
+      await sleep(ms / (levels.length + 1));
+    }
+    if (run) await run.done;
+    await tool('Bash', { command: 'ls renders | wc -l', description: 'Check the output' }, '6');
+    await H('complete_task', { summary: `Rendered (${task}); check passed.`, nothing_to_record: true });
+    return `Done (${task}).`;
+  }
+  await H('worklist_set', { items: [{ text: 'Run the integration suite', state: 'doing' }] });
+  await sleep(8000);
+  const cmd = "HELM_RESOURCE=heavy HELM_ESTIMATE_MIN=1 bash -c 'for i in 1 2 3 4; do echo \"HELM-PROGRESS $i/4 suite part $i\"; sleep 10; done; echo all 212 passed'";
+  const run = await bashBackground({ command: cmd, description: 'Run the integration suite' }, 40000);
+  if (run) {
+    await run.done;
+    return jobWoken('ran it myself');
+  }
+  log('hostjob-parked', task, Date.now());
+  return 'Parked: Helm runs the suite when the slot frees.';
+}
+
+/** The builder in the RULES run: a command rule refuses its npm test; a finish rule holds complete_task until a chart. */
+async function rulesBuilder() {
+  await H('worklist_set', { items: [{ text: 'Change the notes', state: 'doing' }] });
+  const id = `toolu_${uuid().slice(0, 12)}`;
+  const input = { command: 'npm test', description: 'Run the full suite' };
+  out({ type: 'assistant', message: { id: `msg_${uuid()}`, type: 'message', role: 'assistant', model: 'fake', content: [{ type: 'tool_use', id, name: 'Bash', input }], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, ...msgBase() });
+  const denied = await preToolUse('Bash', input, id);
+  out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: !!denied, content: denied ?? 'ok' }] }, ...msgBase() });
+  log('rules-command', denied ? 'refused' : 'NOT-REFUSED', String(denied ?? '').slice(0, 300));
+  await sh('git init -q . 2>/dev/null; echo y >> notes.txt && git add notes.txt && git -c user.name=Scratch -c user.email=scratch@example.com commit -qm "Update the notes" && grep y notes.txt');
+  const first = await H('complete_task', { summary: 'Changed the notes.', nothing_learned: true, no_note_why: 'a rule refusal, not an error' });
+  log('rules-finish', /notes-chart/.test(first) ? 'refused' : 'NOT-REFUSED', first.replace(/\n/g, ' ').slice(0, 300));
+  await H('post_preview', { kind: 'chart', title: 'Notes', content: JSON.stringify({ type: 'bar', labels: ['lines'], series: [{ name: 'notes', values: [2] }] }) });
+  const second = await H('complete_task', { summary: 'Changed the notes; posted the chart.', nothing_learned: true, no_note_why: 'a rule refusal, not an error' });
+  log('rules-complete', second.replace(/\n/g, ' ').slice(0, 200));
+  return 'Done.';
+}
+
+/** The builder in the BASELINE run: asks for main's baseline; Helm measures it once and wakes it. */
+async function baselineBuilder() {
+  await H('worklist_set', { items: [{ text: "Get main's perf baseline", state: 'doing' }] });
+  const r = await tool('mcp__helm__get_baseline', { name: 'demo-perf' });
+  log('baseline-first', Date.now(), r.replace(/\n/g, ' ').slice(0, 300));
+  return /Stored: nothing was run/.test(r) ? baselineWoken(r) : 'Waiting for the baseline.';
+}
+/** Told the result: asks again (stored now, nothing run) and finishes. */
+async function baselineWoken(text) {
+  log('baseline-woken', Date.now(), text.replace(/\n/g, ' ').slice(0, 300));
+  const r = await tool('mcp__helm__get_baseline', { name: 'demo-perf' });
+  log('baseline-second', /Stored: nothing was run/.test(r) ? 'stored' : 'NOT-STORED', Date.now(), r.replace(/\n/g, ' ').slice(0, 300));
+  await H('worklist_update', { updates: [{ item: 1, state: 'done' }] });
+  await H('complete_task', { summary: 'Compared against the stored baseline.', nothing_to_record: true });
+  return 'Done.';
+}
+
+/** Helm ran a parked command and sent its result: the builder finishes. */
+async function jobWoken(text) {
+  log('hostjob-woken', Date.now(), text.replace(/\n/g, ' ').slice(0, 300));
+  await tool('Bash', { command: 'ls suite | wc -l', description: 'Check the output' }, '4');
+  await H('worklist_update', { updates: [{ item: 1, state: 'done' }] });
+  await H('complete_task', { summary: 'The integration suite passed (Helm ran it when the slot freed).', nothing_learned: true, no_note_why: 'a parked command, not an error' });
+  return 'Done.';
+}
+
+/**
+ * The builder in the RESTART run: its suite needs the heavy slot JOB-A holds, so Helm parks it; its context then crosses
+ * the builder window (300k by default). Helm asks for a note, closes the session and starts a fresh one with the note.
+ */
+async function restartBuilder(text) {
+  const task = briefTask(text);
+  log('restart-task', task, Date.now());
+  ctxNow = 20000;
+  await H('worklist_set', { items: [{ text: 'Run the integration suite', state: 'doing' }, { text: 'Port the exporter', state: 'doing' }, { text: 'Check the export', state: 'todo' }] });
+  await sleep(6000); // JOB-A takes the slot first
+  await sh('echo "exporter: half done" > exporter-wip.txt');
+  const cmd = "HELM_RESOURCE=heavy HELM_ESTIMATE_MIN=1 bash -c 'for i in 1 2 3 4; do echo \"HELM-PROGRESS $i/4 suite part $i\"; sleep 5; done; echo all 212 passed'";
+  const run = await bashBackground({ command: cmd, description: 'Run the integration suite' }, 20000);
+  log('restart-parked', run ? 'RAN-NOT-PARKED' : 'parked', Date.now());
+  for (const f of ['src/export.ts', 'src/format.ts', 'src/writer.ts', 'src/reader.ts']) {
+    ctxNow += 75000;
+    await tool('Read', { file_path: f }, `// ${f}: 2,400 lines`);
+  }
+  log('restart-context', ctxNow);
+  return 'Ported most of the exporter; the suite is parked until the slot frees.';
+}
+/** Helm's ask for the restart note: the reply is the note. */
+async function restartNote(text) {
+  log('restart-asked', text.replace(/\n/g, ' ').slice(0, 200));
+  return 'Where it stands: the exporter is ported except the writer; exporter-wip.txt holds the work so far (not committed).\nWaiting on: the integration suite, parked by Helm until the heavy slot frees.\nNext: finish src/writer.ts, then check the export.\nCheck: ls suite.';
+}
+/** The fresh session: brief, note and worklist in its first message; it waits for the parked suite (jobWoken finishes). */
+async function restartFresh(text) {
+  ctxNow = 18000;
+  const ok = (re) => (re.test(text) ? 'yes' : 'NO');
+  log('restart-fresh', `pid=${process.pid}`, `resumed=${!!resumedFrom}`, `brief=${ok(/Helm started you for/)}`, `note=${ok(/## Your note from the last session\nWhere it stands/)}`, `worklist=${ok(/1\. \[doing\] Run the integration suite/)}`);
+  const wip = await sh('cat exporter-wip.txt');
+  log('restart-worktree', wip.trim());
+  await H('worklist_update', { updates: [{ item: 2, state: 'done' }] });
+  return 'Picked up from my note: the exporter is done; waiting for the parked suite.';
+}
+
+/** A tool's result as the CLI hands it to Helm's PostToolUse hooks (those whose matcher fits): the context they add. */
+async function postToolUse(name, input, id, response) {
+  const added = [];
+  for (const m of initHooks.PostToolUse ?? []) {
+    if (m.matcher && !new RegExp(`^(?:${m.matcher})$`).test(name)) continue;
+    for (const cb of m.hookCallbackIds ?? []) {
+      const r = await ask({ subtype: 'hook_callback', callback_id: cb, input: { hook_event_name: 'PostToolUse', tool_name: name, tool_input: input, tool_response: response, tool_use_id: id, session_id: session, cwd: process.cwd(), transcript_path: '' }, tool_use_id: id });
+      const extra = r?.response?.hookSpecificOutput?.additionalContext;
+      if (extra) added.push(extra);
+    }
+  }
+  return added.join('\n');
+}
+
+/**
+ * The builder in the FRESH run: it reads a large file (about 30k tokens), Helm's hook adds the meter to that result,
+ * and with its context grown it saves a note and chooses a fresh session.
+ */
+async function freshBuilder(text) {
+  log('fresh-task', briefTask(text), Date.now());
+  ctxNow = 60000;
+  await H('worklist_set', { items: [{ text: 'Read the importer', state: 'doing' }, { text: 'Port the importer' }, { text: 'Check the import' }] });
+  await sh('echo "importer: parser ported" > importer-wip.txt');
+  const id = `toolu_${uuid().slice(0, 12)}`;
+  const input = { file_path: 'src/importer.ts' };
+  const body = '// importer.ts\n' + 'const row = parse(line);\n'.repeat(5000);
+  out({ type: 'assistant', message: { id: `msg_${uuid()}`, type: 'message', role: 'assistant', model: 'fake', content: [{ type: 'tool_use', id, name: 'Read', input }], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: ctxNow } }, ...msgBase() });
+  const extra = await postToolUse('Read', input, id, { type: 'text', file: { filePath: input.file_path, content: body } });
+  out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: body.slice(0, 200) }] }, ...msgBase() });
+  log('fresh-meter', extra || 'NONE');
+  ctxNow += 30000;
+  await H('worklist_update', { updates: [{ item: 1, state: 'done' }, { item: 2, state: 'doing' }] });
+  const saved = await H('fresh_context', { note: 'Where it stands: the importer is read; the parser is ported (importer-wip.txt, not committed).\nNext: port the writer, then check the import.\nCheck: cat importer-wip.txt.' });
+  log('fresh-chosen', saved.replace(/\n/g, ' ').slice(0, 160));
+  return 'Read the importer; continuing in a fresh session.';
+}
+/** The FRESH run's fresh session: brief, note and worklist in its first message; it finishes the task. */
+async function freshAfter(text) {
+  ctxNow = 15000;
+  const ok = (re) => (re.test(text) ? 'yes' : 'NO');
+  log('fresh-session', `pid=${process.pid}`, `resumed=${!!resumedFrom}`, `chosen=${ok(/You chose to continue in a fresh session/)}`, `brief=${ok(/Helm started you for/)}`, `note=${ok(/## Your note from the last session\nWhere it stands: the importer is read/)}`, `worklist=${ok(/2\. \[doing\] Port the importer/)}`);
+  const wip = await sh('cat importer-wip.txt');
+  await sh('echo "importer: writer ported" >> importer-wip.txt');
+  await H('worklist_update', { updates: [{ item: 2, state: 'done' }, { item: 3, state: 'done' }] });
+  const r = await H('complete_task', { summary: `Ported the importer across a fresh session (${wip.split('\n')[0]}); check passed.`, nothing_learned: true });
+  log('fresh-complete', r.replace(/\n/g, ' ').slice(0, 160));
+  return 'Done.';
+}
+
 /** The builder in the FANOUT run. */
 async function fanBuilder(text) {
   const task = /\[\[(task_[0-9a-f]+)\]\]/.exec(text)?.[1] ?? /task=(task_[0-9a-f]+)/.exec(text)?.[1];
@@ -634,7 +921,15 @@ async function fanBuilder(text) {
   return `Done (${task}).`;
 }
 
-let who = null;
+// Helm resumes a session (`--resume <id>`) in a fresh process after a stop or restart: the role that session had is
+// kept per session in DIR, so a resumed builder is still a builder whatever note wakes it.
+const roleFile = (id) => join(DIR, `role-${id.replace(/[^\w-]/g, '_')}`);
+const resumedFrom = argOf('--resume');
+let who = resumedFrom && existsSync(roleFile(resumedFrom)) ? readFileSync(roleFile(resumedFrom), 'utf8').trim() || null : null;
+if (who) log('resumed-role', resumedFrom, who);
+let roleSaved = null;
+// A Helm from before fresh builders (its director prompt offers spawn_agent): see the DEMO director.
+let preFresh = process.argv.some((a) => /delegate with spawn_agent/.test(a));
 async function drain() {
   if (busy) return;
   busy = true;
@@ -643,16 +938,26 @@ async function drain() {
     // A builder's first message is Helm's brief ("You are Builder A. Helm started you for …"), quoting the task's
     // description with its marker; the director's messages never start that way.
     const brief = /^You are Builder \w+\. Helm started you for /.test(text);
-    const marked = !brief ? null : /Build the artifacts of release/.test(text) ? 'relbuild' : /started a test build \[rt_|asked to rebuild/.test(text) ? 'testbuild' : /FAKE-BUILDER/.test(text) ? 'queue' : /FAKE-ENGINEER-TIER/.test(text) ? 'tier' : /FAKE-ENGINEER-FAIL/.test(text) ? 'failing' : /FAKE-ENGINEER-DASH/.test(text) ? 'dash' : /FAKE-ENGINEER/.test(text) ? 'engineer' : 'queue';
+    const marked = !brief ? null : /Build the artifacts of release/.test(text) ? 'relbuild' : /started a test build \[rt_|asked to rebuild/.test(text) ? 'testbuild' : /FAKE-BUILDER/.test(text) ? 'queue' : /FAKE-ENGINEER-TIER/.test(text) ? 'tier' : /FAKE-ENGINEER-FAIL/.test(text) ? 'failing' : /FAKE-ENGINEER-HANG/.test(text) ? 'hang' : /FAKE-ENGINEER-DASH/.test(text) ? 'dash' : /FAKE-ENGINEER/.test(text) ? 'engineer' : 'queue';
     if (marked && who !== 'director') who = marked;
+    // A builder Helm restarted past its window: its fresh session starts with the restart note (contextsave.ts).
+    if (!brief && !who && /<helm-note kind="restart">/.test(text)) who = 'queue';
+    // A resumed builder's next message (Helm's job note) is a builder's too.
+    if (!brief && !who && (/<helm-note kind="(job|baseline)">/.test(text) || /<helm-note kind="watchdog">[\s\S]*Next on your worklist/.test(text))) who = 'queue';
+    // A Helm from before fresh builders spawns the engineer; its first message is "You are working on the task …" with the director's text.
+    if (!brief && !who && /^You are working on the task "/.test(text) && /FAKE-ENGINEER task=/.test(text)) who = 'engineer';
+    // Stop all ends the session; Helm's resume note then starts a fresh process. The director's copy names who resumed
+    // (projectmode.ts resume); a builder's does not, and it continues the engineer's run.
+    if (!brief && !who && /stopped all work in the project/.test(text) && !/Resumed:|No agent was resumed/.test(text)) who = 'engineer';
     if (brief) briefText = text;
     who ??= 'director';
+    if (roleSaved !== who) { writeFileSync(roleFile(session), who); roleSaved = who; }
     const t0 = Date.now();
     log('turn', who, text.slice(0, 120).replace(/\n/g, ' '));
     log('turn-model', who, model, effort || '(default effort)');
     out({ type: 'system', subtype: 'init', session_id: session, cwd: process.cwd(), tools: [], mcp_servers: [{ name: 'helm', status: 'connected' }], model: 'fake', permissionMode: 'default', slash_commands: [], apiKeySource: 'none', output_style: 'default', claude_code_version: 'fake', uuid: uuid() });
     try {
-      result(await (who === 'relbuild' ? releaseBuilder(text) : who === 'testbuild' ? testBuilder(text) : who === 'queue' ? queueBuilder(text) : who === 'tier' ? tierEngineer(text) : who === 'failing' ? failing(text) : who === 'dash' ? dashEngineer(text) : who === 'engineer' ? engineer(text) : director(text)), t0);
+      result(await (who === 'relbuild' ? releaseBuilder(text) : who === 'testbuild' ? testBuilder(text) : who === 'queue' ? queueBuilder(text) : who === 'tier' ? tierEngineer(text) : who === 'failing' ? failing(text) : who === 'hang' ? hangingEngineer(text) : who === 'dash' ? dashEngineer(text) : who === 'engineer' ? engineer(text) : director(text)), t0);
     } catch (e) {
       log('error', e.stack);
       result(e.isError ? e.message : `Fake failed: ${e.message}`, t0, !!e.isError);
@@ -676,6 +981,7 @@ rl.on('line', (line) => {
     if (m.request?.subtype === 'interrupt') stopped = true;
     if (m.request?.subtype === 'initialize') {
       initHooks = m.request.hooks ?? {};
+      if (/delegate with spawn_agent/.test(JSON.stringify(m.request))) preFresh = true;
       log('agents-option', Object.keys(m.request.agents ?? {}).join(',') || '(none)');
     }
     if (m.request?.subtype === 'set_model') model = m.request.model ?? model;

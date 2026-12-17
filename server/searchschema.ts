@@ -8,9 +8,9 @@
 // one-line snippet and highlights come from FTS's highlight(), which needs the text, and the text comes from nine
 // tables (no single content table to point at). The copy is small next to the sources.
 //
-// Indexed: tasks and discussions (title, description, status summary, conclusion) and their thread messages; Spec
+// Indexed: tasks and discussions (title, description, status summary, conclusion), their thread messages and discoveries; Spec
 // entries (title, summary, body, tags, section path); previews (title, caption, text content); reports (title, body,
-// triage note); journal entries; knowledge notes (title, text, topic, paths); dashboards (title, the user's description)
+// triage note); journal entries; knowledge notes (title, text, topic, paths); glossary terms (name, meaning, acronym, aliases); project tools (name, purpose, when to use, recipe); dashboards (title, the user's description)
 // and their tiles (title, caption, text, recipe; dependencies and kind as extras); agents (name, role, status line) and their
 // final reports and errors; the chat with the director (the user's messages and its replies).
 //
@@ -28,12 +28,12 @@
 // message of a long thread, or in one of a director's hundreds of reports, says less about the item than its own text.
 
 /** Bump when a view or trigger changes: every process drops and recreates them, and the index is rebuilt. */
-export const SEARCH_SCHEMA_VERSION = 3;
+export const SEARCH_SCHEMA_VERSION = 6;
 
 const NL = 'char(10)';
 
-/** A message the user wrote in the chat with the director (as discussions.ts isPlainUserMessage). */
-const CHAT_USER = `e.kind = 'inbound' AND json_extract(e.data, '$.from.kind') = 'user'
+/** A message the user wrote in the chat with the director (as discussions.ts isPlainUserMessage); events aliased e. */
+export const CHAT_USER_SQL = `e.kind = 'inbound' AND json_extract(e.data, '$.from.kind') = 'user'
   AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = e.agent_id AND a.parent_id IS NOT NULL)
   AND coalesce(json_extract(e.data, '$.text'), '') != ''
   AND NOT (${['agent-report', 'user-answer', 'helm-note', 'task-message', 'discussion-message', 'toolbox-question'].map((t) => `json_extract(e.data, '$.text') GLOB '<${t}[^a-z-]*'`).join(' OR ')})`;
@@ -51,6 +51,9 @@ const VIEWS: Record<string, string> = {
     description || ${NL} || status_summary || ${NL} || conclusion AS body, '' AS more FROM tasks`,
   msg: `SELECT 'msg' AS src, m.id AS src_id, 'task' AS kind, m.task_id AS item, t.project_id, '' AS title, '' AS body, m.body AS more
     FROM task_messages m JOIN tasks t ON t.id = m.task_id`,
+  // A task's discoveries (discoveries.ts) find the task, as its thread messages do.
+  disc: `SELECT 'disc' AS src, d.id AS src_id, 'task' AS kind, d.task_id AS item, t.project_id, '' AS title, '' AS body, d.text || ' ' || d.link AS more
+    FROM task_discoveries d JOIN tasks t ON t.id = d.task_id`,
   doc: `SELECT 'doc' AS src, d.id AS src_id, 'doc' AS kind, d.id AS item, d.project_id, d.title,
     d.summary || ${NL} || d.body AS body,
     (CASE WHEN json_valid(d.tags) THEN (SELECT group_concat(value, ' ') FROM json_each(d.tags)) ELSE d.tags END)
@@ -76,6 +79,14 @@ const VIEWS: Record<string, string> = {
   knowledge: `SELECT 'knowledge' AS src, id AS src_id, 'knowledge' AS kind, id AS item, project_id, title, body,
     topic || ${NL} || (CASE WHEN json_valid(paths) THEN (SELECT group_concat(value, ' ') FROM json_each(paths)) ELSE paths END) AS more
     FROM knowledge_notes`,
+  // A glossary term (glossary.ts): its name and meaning; its acronym and aliases go with the extras.
+  term: `SELECT 'term' AS src, id AS src_id, 'term' AS kind, id AS item, project_id, name AS title, meaning AS body,
+    acronym || ' ' || (CASE WHEN json_valid(aliases) THEN coalesce((SELECT group_concat(value, ', ') FROM json_each(aliases)), '') ELSE aliases END) AS more
+    FROM terms`,
+  // A project tool (projecttools.ts): its name and what it is for; when to use it, its recipe and what it produces as extras.
+  tool: `SELECT 'tool' AS src, id AS src_id, 'tool' AS kind, id AS item, project_id, name AS title, purpose AS body,
+    when_to_use || ${NL} || command || ${NL} || steps || ${NL} || produces AS more
+    FROM project_tools`,
   // A dashboard (dashboards.ts): its title and what the user asked it to show.
   dash: `SELECT 'dash' AS src, id AS src_id, 'dashboard' AS kind, id AS item, project_id, title, description AS body, '' AS more FROM dashboards`,
   // A tile is an item of its own (it opens full screen on its dashboard): caption, a text tile's text, the recipe.
@@ -95,7 +106,7 @@ const VIEWS: Record<string, string> = {
   // arrive tagged) and the director's replies to the user. Each message is an item of its own.
   chat: `SELECT 'chat' AS src, e.id AS src_id, 'chat' AS kind, CAST(e.id AS TEXT) AS item, e.project_id, '' AS title,
     json_extract(e.data, '$.text') AS body, '' AS more
-    FROM events e WHERE json_valid(e.data) AND ((${CHAT_USER}) OR (${CHAT_REPLY}))`,
+    FROM events e WHERE json_valid(e.data) AND ((${CHAT_USER_SQL}) OR (${CHAT_REPLY}))`,
 };
 export const SEARCH_SOURCES = Object.keys(VIEWS);
 
@@ -120,11 +131,14 @@ function removeSql(src: string, id: string): string {
 const TABLES: { src: string; table: string; cols: string; when?: string }[] = [
   { src: 'task', table: 'tasks', cols: 'title, description, status_summary, conclusion, project_id' },
   { src: 'msg', table: 'task_messages', cols: 'body, task_id' },
+  { src: 'disc', table: 'task_discoveries', cols: 'text, link, task_id' },
   { src: 'doc', table: 'docs', cols: 'title, summary, body, tags, section_id, project_id' },
   { src: 'preview', table: 'previews', cols: 'title, caption, content, kind, project_id' },
   { src: 'report', table: 'reports', cols: 'title, body, triage_note, project_id' },
   { src: 'journal', table: 'journal', cols: 'title, body, project_id' },
   { src: 'knowledge', table: 'knowledge_notes', cols: 'topic, title, body, paths, project_id' },
+  { src: 'term', table: 'terms', cols: 'name, meaning, acronym, aliases, project_id' },
+  { src: 'tool', table: 'project_tools', cols: 'name, purpose, when_to_use, command, steps, produces, project_id' },
   { src: 'dash', table: 'dashboards', cols: 'title, description, project_id' },
   { src: 'tile', table: 'tiles', cols: 'title, caption, data, recipe, deps, grp, kind, project_id' },
   { src: 'agent', table: 'agents', cols: 'name, role_id, status_line, project_id' },
@@ -165,4 +179,8 @@ CREATE TABLE IF NOT EXISTS search_rows (
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(title, body, more, tokenize = 'porter unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Semantic search (embed.ts): a vector per row of search_rows, dropped with its row or when its row is re-indexed.
+CREATE TABLE IF NOT EXISTS search_vec (rid INTEGER PRIMARY KEY, vec BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS search_vec_del AFTER DELETE ON search_rows BEGIN DELETE FROM search_vec WHERE rid = OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS search_vec_upd AFTER UPDATE ON search_rows BEGIN DELETE FROM search_vec WHERE rid = OLD.id; END;
 `;

@@ -36,7 +36,7 @@ export function onAgentFinished(agentId: string) {
     const at = now();
     // The clock stops: the time spent waiting for review is not time worked on it. A new stretch starts if the agent is sent back.
     run('UPDATE tasks SET review_since = ?, review_agent = ?, review_noted = 0, active_ms = active_ms + MAX(0, ? - COALESCE(active_since, ?)), active_since = NULL WHERE id = ?', at, agent.name, at, at, t.id);
-    addTaskMessage(t, SYSTEM, `${agent.name} finished; waiting for ${manager} to review.`, 'state');
+    addTaskMessage(t, SYSTEM, `${agent.name} finished; waiting for ${manager} to settle it.`, 'state');
   }
 }
 

@@ -23,6 +23,7 @@ export const loadReleases = () => import('./releases');
 export const loadReports = () => import('./reports');
 export const loadDashboards = () => import('./dashboards');
 export const loadIdeas = () => import('./ideas');
+export const loadTimeline = () => import('./timeline');
 export const loadWatches = () => import('./watches');
 
 /** Once the first page has painted and the app is idle: fetch the lazy pages' chunks, so later switches are instant. */

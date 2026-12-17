@@ -6,7 +6,7 @@ import { openChat } from './chat';
 import { buildTree, pathNames } from './spectree';
 
 /**
- * Spec work (server/specwork.ts): the Spec page's button and its three processes, each a discussion with the director
+ * Spec work (server/specwork.ts): the Spec page's button and its four processes, each a discussion with the director
  * that goes section by section; the bar at the top of such a discussion (where it stands, Stop or Continue); and the
  * cards it posts: Review findings (pick some to start a Revise) and proposed new entries (Accept or Drop).
  */
@@ -16,8 +16,9 @@ const MODES: { id: Mode; label: string; line: string }[] = [
   { id: 'review', label: 'Review', line: 'Check the Spec against the project, a section at a time. Changes nothing.' },
   { id: 'revise', label: 'Revise', line: 'Restructure or reword it with the director; you apply each change.' },
   { id: 'create', label: 'Create', line: 'Build entries from the code, part by part; you accept or drop each.' },
+  { id: 'shrink', label: 'Shrink', line: 'Merge overlaps, cut what is done or stale, shorten; you apply each change.' },
 ];
-const NAME: Record<Mode, string> = { review: 'Review', revise: 'Revise', create: 'Create' };
+const NAME: Record<Mode, string> = { review: 'Review', revise: 'Revise', create: 'Create', shrink: 'Shrink' };
 
 /** "Spec work" on the Spec page: Review, Revise or Create, each opening (or resuming) its discussion. */
 export function SpecWorkButton({ s }: { s: ProjectState }) {
@@ -50,7 +51,7 @@ function SpecWorkSheet({ s, onClose }: { s: ProjectState; onClose: () => void })
     <Sheet title="Spec work" onClose={onClose} className="spec-work-sheet">
       <ul className="move-list">
         {MODES.map((m) => {
-          const disabled = m.id === 'review' && empty;
+          const disabled = (m.id === 'review' || m.id === 'shrink') && empty;
           return (
             <li key={m.id}>
               <button className={`move-option spec-work-option ${mode === m.id ? 'here' : ''}`} aria-pressed={mode === m.id} disabled={disabled} onClick={() => setMode(m.id)}>

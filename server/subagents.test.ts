@@ -133,11 +133,34 @@ test('touches: disjoint lists run side by side, overlapping globs wait, broad fo
   // ...and a task naming only broad folders names no files: serial, and the hint says to add touches.
   const vague = task('Polish', 'scheduled', 'Polish things in web/src and server.');
   assert.match(d.overlapRefusal(get(vague.id)!, [get(own.id)!])!, /names no files/);
-  assert.equal(d.parallelHint(get(vague.id)!), 'Runs alone: no files named. Add touches.');
+  assert.equal(d.parallelHint(get(vague.id)!), 'Runs alone: no files named, so it starts once no builder runs. Add touches.');
   assert.ok(sub.pathsOverlap('web/src/home.tsx', 'web/src/*.tsx'));
   assert.ok(sub.pathsOverlap('server/**', 'server/a/b.ts'));
   assert.ok(!sub.pathsOverlap('web/src/*.tsx', 'web/src/sub/x.tsx'));
   assert.ok(!sub.pathsOverlap('server/a.ts', 'server/ab.ts'));
+});
+
+test('pathsOverlap: two globs overlap only when one path could match both', () => {
+  const both = (a: string, b: string, want: boolean) => {
+    assert.equal(sub.pathsOverlap(a, b), want, `${a} vs ${b}`);
+    assert.equal(sub.pathsOverlap(b, a), want, `${b} vs ${a}`);
+  };
+  // bend_light: one broad glob held every other task back.
+  both('crates/*/check/**', 'crates/bl_render/src/**', false);
+  both('crates/*/check/**', 'crates/bl_render/check/x.sh', true);
+  both('crates/*/check/**', 'crates/bl_render', true);
+  both('a/**', 'a/b/*.ts', true);
+  both('a/**/c', 'a/c', true);
+  both('a/x*', 'a/y*', false);
+  both('a/*x*/c', 'a/*y*/c', true);
+  both('*.md', 'docs/x.md', false);
+  both('**/*.test.ts', 'server/x.ts', false);
+  both('**/*.test.ts', 'server', true);
+  both('web/src/*.tsx', 'web', true);
+  // Brace sets are expanded; a character class cannot be told, so it overlaps.
+  both('src/{a,b}/*.ts', 'src/c/x.ts', false);
+  both('src/{a,b}/*.ts', 'src/b/x.ts', true);
+  both('src/[ab]/x.ts', 'src/c/x.ts', true);
 });
 
 test('a subagent row goes to its builder\'s own task, whatever its description names', async () => {

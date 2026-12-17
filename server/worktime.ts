@@ -51,7 +51,10 @@ const overlap = (x: Span[], y: Span[]) => {
 
 /** The task's states over time, from its creation to `end`: [state, from, to]. Null when nothing was recorded. */
 function timeline(t: Row, end: number): [string, number, number][] | null {
-  const rows = all('SELECT from_state, state, at FROM task_states WHERE task_id = ? ORDER BY at, id', t.id);
+  return lineOf(all('SELECT from_state, state, at FROM task_states WHERE task_id = ? ORDER BY at, id', t.id), t, end);
+}
+/** The same from its task_states rows (ordered by time). */
+function lineOf(rows: Row[], t: Row, end: number): [string, number, number][] | null {
   if (!rows.length) return null;
   const start = Number(t.became_task_at ?? t.created_at);
   const out: [string, number, number][] = [];
@@ -86,15 +89,10 @@ export function taskTimes(t: Row, at = now()): TaskTimes {
   // Done or dropped: measured to its finish.
   const ended = (t.state === 'done' || t.state === 'dropped') && t.finished_at != null;
   const end = ended ? Number(t.finished_at) : at;
-  const activeTotal = Number(t.active_ms ?? 0) + (t.active_since ? Math.max(0, end - Number(t.active_since)) : 0);
   const line = timeline(t, end);
   const w = waits(t, end);
-  const waitsAll = merge([...w.user, ...w.review]);
   const active: Span[] = line ? line.filter(([s]) => s === 'active').map(([, a, b]): Span => [a, b]) : [];
-  let workMs: number | null;
-  if (line) workMs = Math.max(0, activeTotal - overlap(waitsAll, active));
-  // No state history (tasks from before it was kept): known only when nothing waited.
-  else workMs = waitsAll.length ? null : activeTotal;
+  const workMs = workOf(t, end, line, [...w.user, ...w.review]);
   const workSince = !ended && t.state === 'active' && t.active_since && !w.openNow && workMs != null ? at : null;
   if (!done) return { workMs, workSince, shipMs: null, parts: null, liveMs: null };
   const start = Number(t.became_task_at ?? t.created_at);
@@ -108,6 +106,77 @@ export function taskTimes(t: Row, at = now()): TaskTimes {
   }
   const rel = get("SELECT MIN(published_at) AS at FROM releases WHERE project_id = ? AND published_at IS NOT NULL AND published_at >= ? AND EXISTS (SELECT 1 FROM json_each(releases.tasks) j WHERE j.value = ?)", t.project_id, end, t.id);
   return { workMs, workSince: null, shipMs, parts, liveMs: rel?.at != null ? Number(rel.at) - start : null };
+}
+
+/** Remove `y` from `x`. */
+export const minusSpans = (x: Span[], y: Span[]): Span[] => {
+  let cur = merge(x);
+  for (const [c, d] of merge(y)) {
+    const next: Span[] = [];
+    for (const [a, b] of cur) {
+      if (d <= a || c >= b) next.push([a, b]);
+      else {
+        if (c > a) next.push([a, c]);
+        if (d < b) next.push([d, b]);
+      }
+    }
+    cur = next;
+  }
+  return cur;
+};
+export const spansTotal = total;
+
+/**
+ * The stretches of a task's work time (its Active stretches less the waits on the user and on review), up to `end`,
+ * or null when the state history cannot place them. Their total is taskTimes' workMs when it is known.
+ */
+export function workSpans(t: Row, end: number): Span[] | null {
+  const line = timeline(t, end);
+  if (!line) return null;
+  const w = waits(t, end);
+  return minusSpans(line.filter(([s]) => s === 'active').map(([, a, b]): Span => [a, b]), [...w.user, ...w.review]);
+}
+
+/** Work time to `end`: Active time less the waits inside it. */
+function workOf(t: Row, end: number, line: [string, number, number][] | null, waitSpans: Span[]): number | null {
+  const activeTotal = Number(t.active_ms ?? 0) + (t.active_since ? Math.max(0, end - Number(t.active_since)) : 0);
+  const waitsAll = merge(waitSpans);
+  const active: Span[] = line ? line.filter(([s]) => s === 'active').map(([, a, b]): Span => [a, b]) : [];
+  if (line) return Math.max(0, activeTotal - overlap(waitsAll, active));
+  // No state history (tasks from before it was kept): known only when nothing waited.
+  return waitsAll.length ? null : activeTotal;
+}
+
+/**
+ * Work time and time to ship of a project's done tasks (`rows`: tasks rows), the numbers taskTimes gives, in three
+ * queries for all of them (the timeline's tiles and charts).
+ */
+export function doneTimes(projectId: string, rows: Row[]): Map<string, { workMs: number | null; shipMs: number }> {
+  const done = rows.filter((t) => t.state === 'done' && t.finished_at != null);
+  const out = new Map<string, { workMs: number | null; shipMs: number }>();
+  if (!done.length) return out;
+  const ids = JSON.stringify(done.map((t) => t.id));
+  const group = (q: string, ...args: (string | number)[]) => {
+    const m = new Map<string, Row[]>();
+    for (const r of all(q, ...args)) {
+      const list = m.get(r.task_id);
+      if (list) list.push(r);
+      else m.set(r.task_id, [r]);
+    }
+    return m;
+  };
+  const states = group('SELECT task_id, from_state, state, at FROM task_states WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY task_id, at, id', ids);
+  const asks = group("SELECT task_id, created_at, answered_at FROM inbox WHERE project_id = ? AND task_id IN (SELECT value FROM json_each(?)) AND kind IN ('question', 'action', 'permission', 'agent_error') AND status != 'held' AND (decided_by IS NULL OR decided_by = 'user')", projectId, ids);
+  const reviews = group("SELECT task_id, created_at, answered_at FROM consults WHERE task_id IN (SELECT value FROM json_each(?)) AND kind = 'review'", ids);
+  for (const t of done) {
+    const end = Number(t.finished_at);
+    const span = (r: Row): Span => [Number(r.created_at), Math.min(Number(r.answered_at ?? end), end)];
+    const st = states.get(t.id);
+    const line = st ? lineOf(st, t, end) : null;
+    const workMs = workOf(t, end, line, [...(asks.get(t.id) ?? []).map(span), ...(reviews.get(t.id) ?? []).map(span)]);
+    out.set(t.id, { workMs, shipMs: Math.max(0, end - Number(t.became_task_at ?? t.created_at)) });
+  }
+  return out;
 }
 
 /** "20 min", "4 h 20 min", or "unknown". */

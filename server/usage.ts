@@ -38,21 +38,28 @@ export type Work = { input: number; output: number };
 export type WorkTracker = Work & { last: { id: string; context: number; output: number } | null };
 export const newWorkTracker = (): WorkTracker => ({ input: 0, output: 0, last: null });
 
-/** Note a call (an assistant message: one call may stream several, with the same id). */
-export function noteCall(t: WorkTracker, id: string, u: CallUsage | undefined) {
-  if (!u) return;
+/** What one call (or one more message of it) added: work, the context it re-sent, and its whole context on a first call. */
+export type CallWork = Work & { resent: number; first: number | null; sent: number };
+
+/** Note a call (an assistant message: one call may stream several, with the same id). Returns what it added. */
+export function noteCall(t: WorkTracker, id: string, u: CallUsage | undefined): CallWork | null {
+  if (!u) return null;
   const output = u.output_tokens ?? 0;
   if (t.last?.id === id) {
-    t.output += Math.max(0, output - t.last.output);
+    const more = Math.max(0, output - t.last.output);
+    t.output += more;
     t.last.output = Math.max(output, t.last.output);
-    return;
+    return { input: 0, output: more, resent: 0, first: null, sent: more };
   }
   const fresh = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
   const context = fresh + (u.cache_read_input_tokens ?? 0);
   // The next call re-sends the last one's context and output: only what grew past that is new.
-  t.input += t.last ? Math.min(fresh, Math.max(0, context - t.last.context - t.last.output)) : (u.input_tokens ?? 0);
+  const input = t.last ? Math.min(fresh, Math.max(0, context - t.last.context - t.last.output)) : (u.input_tokens ?? 0);
+  const first = t.last ? null : context;
+  t.input += input;
   t.output += output;
   t.last = { id, context, output };
+  return { input, output, resent: Math.max(0, context - input), first, sent: fresh + output };
 }
 /** The work noted since the last take; the tracker keeps the last call, for the next one's growth. */
 export function takeWork(t: WorkTracker | undefined): Work {
@@ -63,20 +70,61 @@ export function takeWork(t: WorkTracker | undefined): Work {
   return w;
 }
 
-/** What a turn added, from the session's running total now and the last one seen. */
-export const turnDelta = (total: number, seen: number) => (total >= seen ? total - seen : total);
+/**
+ * Record one main-thread call's work as it happens (runner side, runtime.ts), so a task's work tokens grow while its
+ * turn runs: the turn's first call opens its row (tokens 0 until the result fills them in, recordTurnUsage `row`), later
+ * calls add to it. Returns the row's id.
+ */
+export function recordCallWork(agent: Row, row: number | null, w: CallWork, opts: { tier: string | null; who: string | null; task: string | null; account?: string | null }): number | null {
+  if (!w.input && !w.output && !w.resent) return row;
+  if (row != null) {
+    run('UPDATE token_usage SET work_in = work_in + ?, work_out = work_out + ?, resent = COALESCE(resent, 0) + ? WHERE id = ?', w.input, w.output, w.resent, row);
+    return row;
+  }
+  const account = opts.account && opts.account !== 'main' ? opts.account : null;
+  const res = run(
+    'INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, tier, who, work_in, work_out, resent, account) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)',
+    agent.project_id, agent.id, opts.task, now(), opts.tier, opts.who, w.input, w.output, w.resent, account,
+  );
+  return Number(res.lastInsertRowid);
+}
+
+/**
+ * A builder's starting size: the whole context of its first call, kept on the agent and on its task (the first builder's).
+ * Runner side; called on a session's first call, recorded once per agent.
+ */
+export function noteStartContext(agent: Row, context: number) {
+  if (!context || agent.start_context != null) return;
+  run('UPDATE agents SET start_context = ? WHERE id = ? AND start_context IS NULL', context, agent.id);
+  agent.start_context = context;
+  if (agent.task_id) run('UPDATE tasks SET start_context = ? WHERE id = ? AND start_context IS NULL', context, agent.task_id);
+}
+
+/**
+ * What a turn added, from the session's running total now and the last one seen. A running total that restarts makes
+ * this the whole new total (34M for a turn that sent 2M): `sent`, what the turn's calls sent as usageTotal counts it
+ * (input + cache writes + output, subagents included), caps it.
+ */
+export const turnDelta = (total: number, seen: number, sent?: number) => {
+  const d = total >= seen ? total - seen : total;
+  return sent == null ? d : Math.min(d, Math.max(0, sent));
+};
 
 /**
  * Record the tokens an agent's turn used, from its result's modelUsage. Runner side (runtime.ts). `task`: the task the
  * turn counts for (default the agent's current task; a director's turn names the task it was about, telemetry.ts).
- * `sub`: how much of the turn its SDK subagents used, recorded as its own row (who 'subagent').
+ * `sub`: how much of the turn its SDK subagents used, recorded as its own row (who 'subagent'). `row`: the row its calls
+ * opened (recordCallWork), which takes the turn's tokens instead of a new row.
  */
-export function recordTurnUsage(agent: Row, modelUsage: Record<string, ModelUsage> | null | undefined, tier: string | null = null, who: string | null = null, opts: { task?: string | null; account?: string | null; context?: number; sub?: number; subWork?: Work; work?: Work; subagents?: { agent: Row; tokens: number; tier: string | null; work?: Work }[] } = {}) {
+export function recordTurnUsage(agent: Row, modelUsage: Record<string, ModelUsage> | null | undefined, tier: string | null = null, who: string | null = null, opts: { task?: string | null; account?: string | null; context?: number; sent?: number; row?: number | null; sub?: number; subWork?: Work; work?: Work; subagents?: { agent: Row; tokens: number; tier: string | null; work?: Work }[] } = {}) {
   const total = usageTotal(modelUsage);
   if (!total) return; // a crash or start-up error result carries zeroes: keep the last total seen
-  const added = turnDelta(total, Number(agent.usage_seen ?? 0));
+  const added = turnDelta(total, Number(agent.usage_seen ?? 0), opts.sent);
   run('UPDATE agents SET usage_seen = ? WHERE id = ?', total, agent.id);
-  if (added <= 0) return;
+  if (added <= 0) {
+    if (opts.row != null && opts.context) run('UPDATE token_usage SET context = ? WHERE id = ?', opts.context, opts.row);
+    return;
+  }
   const task = opts.task !== undefined ? opts.task : (agent.task_id ?? null);
   // The account it ran on (accounts.ts): NULL for the main one.
   const account = opts.account && opts.account !== 'main' ? opts.account : null;
@@ -93,7 +141,8 @@ export function recordTurnUsage(agent: Row, modelUsage: Record<string, ModelUsag
     run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, tier, who, work_in, work_out, account) VALUES (?, ?, ?, ?, ?, ?, 'subagent', ?, ?, ?)", agent.project_id, s.agent.id, s.agent.task_id ?? task, n, now(), s.tier, s.work?.input ?? null, s.work?.output ?? null, account);
     if (s.agent.task_id) touched.add(s.agent.task_id);
   }
-  if (left > 0 || (opts.work && opts.work.input + opts.work.output)) insert(Math.max(0, left), who, opts.work, opts.context);
+  if (opts.row != null) run('UPDATE token_usage SET tokens = tokens + ?, context = ? WHERE id = ?', Math.max(0, left), opts.context || null, opts.row);
+  else if (left > 0 || (opts.work && opts.work.input + opts.work.output)) insert(Math.max(0, left), who, opts.work, opts.context);
   if (sub > 0) insert(sub, 'subagent', opts.subWork);
   // The last turn of a task usually ends after complete_task finished it: its row is brought up to date.
   if (task) touched.add(task);
@@ -125,6 +174,16 @@ export function taskWork(taskId: string): TaskWork {
   return { input: Number(r?.i ?? 0), output: Number(r?.o ?? 0), subagents: Number(r?.s ?? 0), full: !Number(r?.legacy ?? 0) };
 }
 export const workTotal = (w: { input: number; output: number; subagents: number }) => w.input + w.output + w.subagents;
+/**
+ * A task's work tokens for estimates (telemetry, progress medians, similar tasks): null when any of its rows has only
+ * the mixed number (recorded before the split, Nov 24 2026), so older tasks are left out rather than counted high.
+ */
+export function taskWorkTokens(taskId: string): number | null {
+  const w = taskWork(taskId);
+  return w.full && workTotal(w) > 0 ? workTotal(w) : null;
+}
+/** The context a task's calls re-sent (cache reads and re-written context): shown apart, never in work. */
+export const taskResent = (taskId: string) => Number(get('SELECT COALESCE(SUM(resent), 0) AS n FROM token_usage WHERE task_id = ?', taskId)?.n ?? 0);
 export const projectTokens = (projectId: string) => Number(get('SELECT COALESCE(SUM(tokens), 0) AS n FROM token_usage WHERE project_id = ?', projectId)?.n ?? 0);
 
 /** Tokens per agent of a project, for the project state the dashboard reads. */
@@ -138,10 +197,11 @@ export function agentTokensIn(projectId: string): Record<string, number> {
  * Tokens per tier (tiers.ts), for a project or the whole install. Turns from before tiers count as "none". With
  * sinceReset (the Telemetry page), each project's tokens count from its last Telemetry reset (telemetryreset.ts).
  */
+/** Tokens per work tier; GPT builders' (account 'gpt', gptbuilder.ts) under 'gpt', apart from Claude's tiers. */
 export function tokensByTier(projectId?: string, sinceReset = false): Record<string, number> {
   const out: Record<string, number> = {};
   const since = sinceReset ? sinceSql('token_usage.at', 'token_usage.project_id') : '';
-  for (const r of all(`SELECT COALESCE(tier, 'none') AS t, SUM(tokens) AS n FROM token_usage WHERE 1 = 1 ${projectId ? 'AND project_id = ?' : ''}${since} GROUP BY t`, ...(projectId ? [projectId] : []))) out[r.t] = Number(r.n);
+  for (const r of all(`SELECT CASE WHEN account = 'gpt' THEN 'gpt' ELSE COALESCE(tier, 'none') END AS t, SUM(tokens) AS n FROM token_usage WHERE 1 = 1 ${projectId ? 'AND project_id = ?' : ''}${since} GROUP BY t`, ...(projectId ? [projectId] : []))) out[r.t] = Number(r.n);
   return out;
 }
 

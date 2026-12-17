@@ -3,8 +3,8 @@ import type { Row } from './db.ts';
 import { getProject, touchProject } from './store.ts';
 import { addTaskMessage, createTask, getTask, taskRef } from './tasks.ts';
 import type { Author } from './tasks.ts';
-import { createRequest, repeatedRequest } from './requests.ts';
 import { rootAgent, sendToAgent } from './agents.ts';
+import { HOST_COORD_REFUSAL, hostCoordination } from './hostcoord.ts';
 
 /**
  * Directors talking across projects (message_project). A conversation is a pair of discussions, one in each project,
@@ -13,13 +13,11 @@ import { rootAgent, sendToAgent } from './agents.ts';
  * director is woken with it in a <project-message> tag. Replies go back the same way into the same pair.
  *
  * A message asking the other project to do work (create, change or schedule a task, or change its code) is a work
- * request: it is posted only in the sender's side, with a request to the user there (Allow / Decline). Nothing reaches
- * the peer until Allow; then it is delivered marked work="allowed" and the peer's director plans it its own way.
- * Decline tells the sender (its <user-answer>). A director never creates tasks or starts agents in another project.
+ * request (work: true). It goes straight through like any message, with no request to the user, marked work="request"
+ * so the peer's director knows it may plan it there its own way. A plain message stays information: work cannot start
+ * from it. A director never creates tasks or starts agents in another project. The user sees the threads as quiet
+ * lines on Home (crossLines), never in Needs you.
  */
-
-export const ALLOW = 'Allow';
-export const DECLINE = 'Decline';
 
 const HELM: Author = { author: 'system', name: 'Helm' };
 /** How a message from another project's director shows in a thread: its own author kind, never the local director. */
@@ -46,13 +44,33 @@ export function peerView(taskId: string): { project_id: string; name: string; fr
   };
 }
 
-/** Cross-project threads in a project with a message from the peer the user has not opened since. */
-export function unreadThreads(projectId: string): { id: string; title: string; peer: string }[] {
+/** How long a cross-project thread stays on Home after its last message, once its replies are read. */
+export const CROSS_LINE_MS = 2 * 24 * 3600_000;
+
+export type CrossLine = { id: string; title: string; peer: string; kind: 'sent' | 'asks' | 'replied'; unread: boolean; at: number };
+
+/**
+ * Home's quiet lines for cross-project threads: each thread with an unread message from the peer, or any message in
+ * the last CROSS_LINE_MS. kind is who spoke last: this project (sent), or the peer, on a thread it started (asks) or
+ * this project started (replied).
+ */
+export function crossLines(projectId: string, at = now()): CrossLine[] {
   return all(
-    `SELECT t.id, t.title, p.name AS peer FROM project_threads r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects p ON p.id = r.peer_project_id
-     WHERE r.project_id = ? AND r.last_in_at IS NOT NULL AND r.last_in_at > COALESCE(r.seen_at, 0) ORDER BY r.last_in_at DESC LIMIT 5`,
-    projectId,
-  ).map((r) => ({ id: String(r.id), title: String(r.title), peer: String(r.peer ?? '') }));
+    `SELECT t.id, t.title, p.name AS peer, r.started_here, r.last_in_at, r.seen_at, m.author, m.created_at AS at
+     FROM project_threads r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects p ON p.id = r.peer_project_id
+     JOIN task_messages m ON m.id = (SELECT MAX(id) FROM task_messages WHERE task_id = r.task_id AND author IN ('project', 'director'))
+     WHERE r.project_id = ? AND t.state != 'archived'
+       AND (m.created_at > ? OR (r.last_in_at IS NOT NULL AND r.last_in_at > COALESCE(r.seen_at, 0)))
+     ORDER BY m.created_at DESC LIMIT 5`,
+    projectId, at - CROSS_LINE_MS,
+  ).map((r) => ({
+    id: String(r.id),
+    title: String(r.title),
+    peer: String(r.peer ?? 'another project'),
+    kind: r.author !== 'project' ? 'sent' : r.started_here ? 'replied' : 'asks',
+    unread: !!r.last_in_at && r.last_in_at > (r.seen_at ?? 0),
+    at: Number(r.at),
+  }));
 }
 
 /** The user opened the thread: its replies are read. Returns whether anything changed. */
@@ -86,6 +104,8 @@ function ownSide(from: Row, to: Row, subject: string, replyTo: string | undefine
   return tx(() => {
     const t = createTask(from.id, { title: subject, state: 'open', origin: 'director', kind: 'discussion', status_summary: `With ${to.name}` }, by);
     run('INSERT INTO project_threads (task_id, project_id, peer_project_id, started_here, created_at) VALUES (?,?,?,1,?)', t.id, from.id, to.id, now());
+    // Not a discussion: shown on the timeline (↗) and under From other projects, never in the Discussions list.
+    run("UPDATE tasks SET system_thread = 'peer' WHERE id = ?", t.id);
     return t;
   });
 }
@@ -99,6 +119,7 @@ function peerSide(own: Row, from: Row, to: Row): Row {
     const t = createTask(to.id, { title: own.title, state: 'open', origin: 'director', kind: 'discussion', status_summary: `From ${from.name}` }, HELM);
     run('INSERT INTO project_threads (task_id, project_id, peer_project_id, peer_task_id, started_here, created_at) VALUES (?,?,?,?,0,?)', t.id, to.id, from.id, own.id, now());
     run('UPDATE project_threads SET peer_task_id = ? WHERE task_id = ?', t.id, own.id);
+    run("UPDATE tasks SET system_thread = 'peer' WHERE id = ?", t.id);
     return t;
   });
 }
@@ -111,9 +132,9 @@ async function deliver(own: Row, from: Row, to: Row, body: string, work: boolean
   run('UPDATE project_threads SET last_in_at = ? WHERE task_id = ?', now(), side.id);
   touchProject(to.id);
   const title = String(side.title).replace(/"/g, "'");
-  const tag = `<project-message discussion="${side.id}" title="${title}" from="${String(from.name).replace(/"/g, "'")}"${work ? ' work="allowed"' : ''}>`;
+  const tag = `<project-message discussion="${side.id}" title="${title}" from="${String(from.name).replace(/"/g, "'")}"${work ? ' work="request"' : ''}>`;
   const how = work
-    ? `The user allowed this work request from ${from.name}. Plan it in this project your own way (create_task here as usual) and answer ${from.name} with message_project reply_to "${side.id}".`
+    ? `A work request from ${from.name}. Plan it in this project your own way if it fits your Spec and plan (create_task here as usual), and answer ${from.name} with message_project reply_to "${side.id}".`
     : `Answer with message_project (project "${from.name}", reply_to "${side.id}"); task_post there only notes it for the user here. Asking ${from.name} to do work needs work: true.`;
   await sendToAgent(rootAgent(to).id, `${tag}\n${body}\n\n(${how})\n</project-message>`, { kind: 'agent', name: `${from.name} director` }, [], false);
   return side;
@@ -121,7 +142,7 @@ async function deliver(own: Row, from: Row, to: Row, body: string, work: boolean
 
 const withLinks = (message: string, links?: string[]) => (links?.length ? `${message.trim()}\n\nLinks:\n${links.map((l) => `- ${l}`).join('\n')}` : message.trim());
 
-/** message_project: talk to another project's director, or ask it for work (through the user). */
+/** message_project: talk to another project's director, or ask it for work. Both go straight through. */
 export async function messageProject(
   agent: Row,
   input: { project: string; subject: string; message: string; links?: string[]; reply_to?: string; work?: boolean; why?: string },
@@ -134,51 +155,20 @@ export async function messageProject(
     return { text: `No project "${input.project}". Projects: ${names || 'none'}.`, error: true };
   }
   if (to.id === from.id) return { text: 'That is this project: use task_post or a discussion here.', error: true };
-  if (input.work && !input.why?.trim()) return { text: 'A work request says why (why): the user decides on it.', error: true };
+  const coord = hostCoordination(`${input.subject}\n${input.message}`, all('SELECT name FROM hosts').map((h) => String(h.name)));
+  if (coord) {
+    console.log(`[hostcoord] refused message_project from ${from.name} to ${to.name}: "${coord.replace(/\s+/g, ' ').slice(0, 80)}"`);
+    return { text: HOST_COORD_REFUSAL, error: true };
+  }
   const by: Author = { author: 'director', name: agent.name, id: agent.id };
   const own = ownSide(from, to, input.subject.trim(), input.reply_to, by);
   if ('error' in own) return { text: own.error, error: true };
   reopen(own);
-  const body = withLinks(input.message, input.links);
-
-  if (input.work) {
-    const title = `${from.name} asks ${to.name}: ${own.title}`.slice(0, 160);
-    const text = `**${from.name}** asks **${to.name}** to do work.\n\n**What:** ${body}\n\n**Why:** ${input.why!.trim()}\n\nAllow: ${to.name}'s director gets it and plans it there its own way. Decline: nothing reaches ${to.name}.`;
-    const again = repeatedRequest(own.id, 'question', title, text);
-    if (again) return { text: `A work request for this is already open on ${taskRef(own)}: withdraw it first to change it.`, error: true };
-    addTaskMessage(own, by, `Work request to ${to.name}, waiting for the user's Allow:\n\n${body}`);
-    const { id } = createRequest({
-      projectId: from.id, agentId: agent.id, kind: 'question', title, body: text,
-      options: [{ label: ALLOW, detail: `${to.name}'s director plans it in ${to.name}` }, { label: DECLINE, detail: `Nothing is sent to ${to.name}` }],
-      payload: { recommendation: '', xwork: { from: from.id, to: to.id, own: own.id, body } },
-      importance: 3, blocking: false, task: own,
-    });
-    return { text: `Filed as a work request (request ${id}) on ${taskRef(own)}. Nothing reaches ${to.name} until the user allows it; their answer comes to you.` };
-  }
-
-  addTaskMessage(own, by, body);
-  const side = await deliver(own, from, to, body, false);
-  return { text: `Sent to ${to.name}'s director (their thread ${side.id}); its replies arrive in ${taskRef(own)}.` };
-}
-
-/**
- * The user answered a work request (answers.ts). Allow delivers it; Decline, or a note alone (it never allows), leaves
- * the peer untouched. Returns a line added to the sender's <user-answer>, or '' when it is not a work request.
- */
-export async function onWorkAnswer(item: Row, choice: string | undefined): Promise<string> {
-  const p = JSON.parse(item.payload || '{}').xwork;
-  if (!p) return '';
-  const own = getTask(p.own);
-  const from = getProject(p.from);
-  const to = getProject(p.to);
-  if (!own || !from || !to) return '\n(The thread or a project is gone: nothing was sent.)';
-  if (choice === ALLOW) {
-    addTaskMessage(own, HELM, `The user allowed the work request: sent to ${to.name}.`, 'state');
-    await deliver(own, from, to, p.body, true);
-    return `\nSent to ${to.name}'s director, who plans it there; its replies arrive in ${taskRef(own)}.`;
-  }
-  addTaskMessage(own, HELM, `The user declined the work request: nothing was sent to ${to.name}.`, 'state');
-  return `\nDeclined: nothing was sent to ${to.name}.`;
+  const why = input.work && input.why?.trim() ? `\n\n**Why:** ${input.why.trim()}` : '';
+  const body = withLinks(input.message, input.links) + why;
+  addTaskMessage(own, by, input.work ? `Work request to ${to.name}:\n\n${body}` : body);
+  const side = await deliver(own, from, to, body, !!input.work);
+  return { text: `Sent${input.work ? ' as a work request' : ''} to ${to.name}'s director (their thread ${side.id}); its replies arrive in ${taskRef(own)}.` };
 }
 
 /** Why a director's create_task naming another project is refused, or null. */
@@ -186,13 +176,14 @@ export function crossProjectTaskRefusal(projectId: string, named: string | undef
   if (!named?.trim()) return null;
   const p = resolveProject(named);
   if (p && p.id === projectId) return null;
-  return `create_task makes tasks in this project only. To ask ${p ? p.name : `"${named}"`} for work, send a work request: message_project with work: true and why; the user decides, and its director plans it there. Nothing was created.`;
+  return `create_task makes tasks in this project only. To ask ${p ? p.name : `"${named}"`} for work, send a work request: message_project with work: true; its director plans it there. Nothing was created.`;
 }
 
 /**
- * The user's rule: cross-project work starts only with their approval. In a director's turn started by another
- * project's message the user has not allowed (a <project-message> without work="allowed"), making or scheduling work
- * is refused: returns why, or null. A turn that also carries an allowed request may plan it.
+ * Work from another project starts only from a work request. In a director's turn started by another project's plain
+ * message (a <project-message> without a work attribute), making or scheduling work is refused: returns why, or null.
+ * A turn that also carries a work request (work="request", or "allowed" from before requests went straight through)
+ * may plan it.
  */
 export function unapprovedWorkRefusal(agentId: string): string | null {
   const last = get("SELECT MAX(id) AS id FROM events WHERE agent_id = ? AND kind = 'result'", agentId)?.id ?? 0;
@@ -200,10 +191,10 @@ export function unapprovedWorkRefusal(agentId: string): string | null {
   for (const e of all("SELECT data FROM events WHERE agent_id = ? AND kind = 'inbound' AND id > ? ORDER BY id", agentId, last)) {
     const head = /^<project-message\b([^>]*)>/.exec(String(JSON.parse(e.data || '{}').text ?? ''))?.[1];
     if (head === undefined) continue;
-    if (/\bwork="allowed"/.test(head)) return null;
+    if (/\bwork="(request|allowed)"/.test(head)) return null;
     from ??= /\bfrom="([^"]*)"/.exec(head)?.[1] ?? 'another project';
   }
   return from
-    ? `This came from ${from} without the user's approval: reply asking them to send it as a work request (work: true), or ask your user. Nothing was changed.`
+    ? `This came from ${from} as a plain message, which is information only: reply asking them to send it as a work request (work: true). Nothing was changed.`
     : null;
 }

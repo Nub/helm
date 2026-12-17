@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as RPointerEvent, ReactNode } from 'react';
 import { AttachButton, AttachTray, dropTarget, pasteInto, useAttachDraft } from './attachments';
 import { useStoredText } from './drafts';
@@ -10,6 +10,7 @@ import { pageHref, plainRefs, refIds, splitRefs } from './refs';
 import type { Page } from './refs';
 import type { ChipEnv } from './refs';
 import { dateOnly, dateTime } from './time';
+import { useTermSuggest } from './termsuggest';
 
 // ---------- routing (hash based, so it works from any static host path) ----------
 
@@ -92,17 +93,22 @@ export function ago(ts: number): string {
 /** "Nov 18, 12:52 pm" (time.ts has the other forms). */
 export const clock = dateTime;
 
-/** Re-render periodically so "5 min ago" labels stay honest. */
+/** Re-render periodically so "5 min ago" labels stay honest; not while the tab is hidden (once on its return). */
 export function useTick(ms = 30000) {
   const [, set] = useState(0);
   useEffect(() => {
-    const t = setInterval(() => set((n) => n + 1), ms);
-    return () => clearInterval(t);
+    const tick = () => !document.hidden && set((n) => n + 1);
+    const t = setInterval(tick, ms);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [ms]);
 }
 
 export const modelLabel = (id: string) =>
-  ({ 'claude-fable-5-2': 'Fable 5.2', 'claude-opus-5-5': 'Opus 5.5', 'claude-sonnet-5-5': 'Sonnet 5.5', 'claude-haiku-5-5': 'Haiku 5.5' })[id] ?? id;
+  ({ 'claude-fable-5-2': 'Fable 5.2', 'claude-opus-5-5': 'Opus 5.5', 'claude-sonnet-5-5': 'Sonnet 5.5', 'claude-haiku-5-5': 'Haiku 5.5' })[id] ?? (/^gpt/i.test(id) ? `GPT${id.slice(3)}` : id);
 
 /**
  * "Skilled · Opus 5.5", or "Light · Haiku 5.5 · low effort": the tier an agent runs at now, with its model, and its
@@ -553,6 +559,7 @@ export function Composer({
   const [over, setOver] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const draft = useAttachDraft(attachTo, null, draftKey ?? null);
+  const suggest = useTermSuggest(attachTo, text, setText, ref);
   const canSend = (!!text.trim() || draft.ready.length > 0) && !busy && !draft.uploading;
   // A kept draft comes back at its full height.
   useEffect(() => {
@@ -583,6 +590,7 @@ export function Composer({
       className={`composer ${attachTo ? 'with-attach' : ''} ${second ? 'two' : ''} ${over ? 'drop-over' : ''}`}
       {...(attachTo ? dropTarget(draft, setOver) : {})}
     >
+      {suggest.row}
       {attachTo && <AttachTray items={draft.items} onRemove={draft.drop} />}
       {attachTo && <AttachButton draft={draft} className="icon-btn composer-attach" label="Attach photos or files" />}
       <textarea
@@ -592,11 +600,14 @@ export function Composer({
         rows={1}
         onChange={(e) => {
           setText(e.target.value);
+          suggest.sync(e.target);
           e.target.style.height = 'auto';
           e.target.style.height = `${Math.min(e.target.scrollHeight, 220)}px`;
         }}
+        onSelect={(e) => suggest.sync(e.currentTarget)}
         onPaste={attachTo ? pasteInto(draft) : undefined}
         onKeyDown={(e) => {
+          if (suggest.onKey(e)) return;
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             void send();
@@ -665,6 +676,21 @@ function niceTicks(min: number, max: number, count = 4): number[] {
  */
 export function Chart({ spec, compact = false, width = 640, height, table = true }: { spec: ChartSpec; compact?: boolean; width?: number; height?: number; table?: boolean }) {
   const [hover, setHover] = useState<number | null>(null);
+  // Compact (a thumbnail): drawn at the box's real pixel size, so its axis text stays readable however small the box.
+  const plotRef = useRef<HTMLDivElement>(null);
+  const [box, setBox] = useState<{ w: number; h: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = plotRef.current;
+    if (!compact || !el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0) setBox((b) => (b && Math.abs(b.w - r.width) < 1 && Math.abs(b.h - r.height) < 1 ? b : { w: r.width, h: r.height }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
   const series = spec.series.slice(0, 6);
   const n = Math.max(0, ...series.map((s) => s.values.length));
   const labels = Array.from({ length: n }, (_, i) => String(spec.labels?.[i] ?? i + 1));
@@ -673,25 +699,40 @@ export function Chart({ spec, compact = false, width = 640, height, table = true
   // Stacked: each label's values pile up (positive values only make sense stacked; negatives start from 0 downwards).
   const stack = (sign: 1 | -1) => Array.from({ length: n }, (_, i) => series.reduce((t, s) => t + (Number.isFinite(s.values[i]) && Math.sign(s.values[i]) === sign ? s.values[i] : 0), 0));
   // A narrower drawing (a dashboard tile on a phone) keeps its text readable when scaled to the box.
-  const W = width;
-  const H = height ?? (compact ? 480 : width < 640 ? 260 : 320);
-  const pad = { l: compact ? 40 : 46, r: compact ? 40 : type === 'line' && series.length <= 4 ? 84 : 14, t: compact ? 60 : 12, b: compact ? 60 : 30 };
+  const W = compact ? Math.max(40, box?.w ?? 240) : width;
+  const H = compact ? Math.max(30, box?.h ?? 120) : (height ?? (width < 640 ? 260 : 320));
   const all = (piled ? [...stack(1), ...stack(-1)] : series.flatMap((s) => s.values)).filter((v) => Number.isFinite(v));
   if (!all.length || !n) return <Empty title="Chart has no data" />;
   const bars = type === 'bar' || type === 'stacked';
   const fromZero = bars || type === 'area';
   const lo = fromZero ? Math.min(0, ...all) : Math.min(...all);
   const hi = Math.max(...all);
-  const ticks = niceTicks(fromZero ? lo : lo - (hi - lo) * 0.08, hi);
+  const ticks = niceTicks(fromZero ? lo : lo - (hi - lo) * 0.08, hi, compact ? (H < 100 ? 1 : H < 170 ? 2 : 3) : 4);
+  const unit = spec.unit ? ` ${spec.unit}` : '';
+  // The top tick carries the unit, so the y axis always says what it measures.
+  const tickText = (t: number, k: number) => (k === ticks.length - 1 && spec.unit ? `${fmt(t)}${unit}` : fmt(t));
+  const charW = compact ? 5.8 : 6.8;
+  const yw = Math.min(W * 0.4, Math.max(compact ? 0 : 46, 8 + charW * Math.max(...ticks.map((t, k) => tickText(t, k).length))));
+  const pad = { l: yw, r: compact ? 6 : type === 'line' && series.length <= 4 ? 84 : 14, t: compact ? 7 : 12, b: compact ? 16 : 30 };
   const y0 = ticks[0];
   const y1 = ticks[ticks.length - 1];
-  const iw = W - pad.l - pad.r;
-  const ih = H - pad.t - pad.b;
+  const iw = Math.max(4, W - pad.l - pad.r);
+  const ih = Math.max(4, H - pad.t - pad.b);
   const y = (v: number) => pad.t + ih - ((v - y0) / (y1 - y0)) * ih;
   const band = iw / n;
   const x = (i: number) => (bars ? pad.l + band * (i + 0.5) : n === 1 ? pad.l + iw / 2 : pad.l + (iw * i) / (n - 1));
-  const labelEvery = Math.ceil(n / (iw / 70));
-  const unit = spec.unit ? ` ${spec.unit}` : '';
+  // X labels every so often, the first and last always; compact ones are cut to fit.
+  const labelGap = compact ? 56 : 70;
+  const labelEvery = Math.max(1, Math.ceil(n / Math.max(1, iw / labelGap)));
+  const xShown = (i: number) => i === 0 || i === n - 1 || (i % labelEvery === 0 && x(i) - x(0) >= labelGap && x(n - 1) - x(i) >= labelGap);
+  const xMax = compact ? Math.max(3, Math.floor((n > 1 ? Math.min(iw / 2, labelGap * 1.6) : iw) / charW)) : 12;
+  const cut = (l: string) => (l.length > xMax ? `${l.slice(0, xMax - 1)}…` : l);
+  // The first and last labels hang inwards instead of off the drawing (lines run edge to edge).
+  const edge = (i: number) => (n > 1 && (!bars || compact) ? (i === 0 ? 'start' : i === n - 1 ? 'end' : null) : null);
+  const xAnchor = (i: number) => edge(i) ?? 'middle';
+  // Compact bars: the end labels sit at the plot's edges, so they are not cut off.
+  const xAt = (i: number) => (bars && edge(i) ? (i === 0 ? pad.l : pad.l + iw) : x(i));
+  const showKey = series.length > 1 || !!series[0]?.name;
 
   const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const box = e.currentTarget.getBoundingClientRect();
@@ -700,34 +741,36 @@ export function Chart({ spec, compact = false, width = 640, height, table = true
     setHover(i >= 0 && i < n ? i : null);
   };
 
-  const barW = type === 'stacked' ? Math.max(2, Math.min(compact ? 90 : 48, band * 0.6)) : Math.max(2, Math.min(compact ? 90 : 34, (band * 0.72) / series.length - 2));
+  const barW = type === 'stacked' ? Math.max(2, Math.min(48, band * 0.6)) : Math.max(2, Math.min(34, (band * 0.72) / series.length - 2));
   // Stacked bars: where each segment starts, per label and sign.
   const base = { up: Array(n).fill(0) as number[], down: Array(n).fill(0) as number[] };
 
+  const key = (
+    <div className="chart-legend">
+      {series.map((s, k) => (
+        <span key={k}>
+          <i style={{ background: `var(--series-${k + 1})` }} />
+          {s.name ?? `Series ${k + 1}`}
+        </span>
+      ))}
+    </div>
+  );
+
   return (
     <figure className={`chart ${compact ? 'chart-compact' : ''}`}>
-      {!compact && series.length > 1 && (
-        <figcaption className="chart-legend">
-          {series.map((s, k) => (
-            <span key={k}>
-              <i style={{ background: `var(--series-${k + 1})` }} />
-              {s.name ?? `Series ${k + 1}`}
-            </span>
+      {compact && spec.title && <figcaption className="chart-title">{spec.title}</figcaption>}
+      {!compact && showKey && key}
+      <div className="chart-plot" ref={plotRef}>
+        <svg viewBox={`0 0 ${W} ${H}`} onPointerMove={compact ? undefined : onMove} onPointerLeave={() => setHover(null)} role="img" aria-label={spec.title ?? 'Chart'}>
+          {ticks.map((t, k) => (
+            <g key={t}>
+              <line x1={pad.l} x2={W - pad.r} y1={y(t)} y2={y(t)} className={t === 0 || k === 0 ? 'axis' : 'grid'} />
+              <text x={pad.l - (compact ? 4 : 8)} y={y(t) + (compact ? 3.5 : 4)} textAnchor="end" className="tick">
+                {tickText(t, k)}
+              </text>
+            </g>
           ))}
-        </figcaption>
-      )}
-      <div className="chart-plot">
-        <svg viewBox={`0 0 ${W} ${H}`} onPointerMove={onMove} onPointerLeave={() => setHover(null)} role="img" aria-label={spec.title ?? 'Chart'}>
-          {!compact &&
-            ticks.map((t) => (
-              <g key={t}>
-                <line x1={pad.l} x2={W - pad.r} y1={y(t)} y2={y(t)} className={t === 0 ? 'axis' : 'grid'} />
-                <text x={pad.l - 8} y={y(t) + 4} textAnchor="end" className="tick">
-                  {fmt(t)}
-                </text>
-              </g>
-            ))}
-          {!compact && labels.map((l, i) => (i % labelEvery === 0 ? <text key={i} x={x(i)} y={H - 9} textAnchor="middle" className="tick">{l.length > 12 ? `${l.slice(0, 11)}…` : l}</text> : null))}
+          {labels.map((l, i) => (xShown(i) ? <text key={i} x={xAt(i)} y={H - (compact ? 4 : 9)} textAnchor={xAnchor(i)} className="tick">{cut(l)}</text> : null))}
           {hover !== null && !bars && <line x1={x(hover)} x2={x(hover)} y1={pad.t} y2={pad.t + ih} className="crosshair" />}
           {hover !== null && bars && <rect x={pad.l + band * hover} y={pad.t} width={band} height={ih} className="hover-band" />}
           {type === 'area'
@@ -743,7 +786,7 @@ export function Chart({ spec, compact = false, width = 640, height, table = true
                   return (
                     <g key={k}>
                       <polygon points={[...top, ...bottom].join(' ')} fill={`var(--series-${k + 1})`} opacity={0.8} />
-                      <polyline points={top.join(' ')} fill="none" stroke={`var(--series-${k + 1})`} strokeWidth={compact ? 4 : 1.5} strokeLinejoin="round" />
+                      <polyline points={top.join(' ')} fill="none" stroke={`var(--series-${k + 1})`} strokeWidth={1.5} strokeLinejoin="round" />
                     </g>
                   );
                 });
@@ -754,7 +797,7 @@ export function Chart({ spec, compact = false, width = 640, height, table = true
                 const last = s.values.length - 1;
                 return (
                   <g key={k}>
-                    <polyline points={pts.join(' ')} fill="none" stroke={`var(--series-${k + 1})`} strokeWidth={compact ? 5 : 2} strokeLinejoin="round" strokeLinecap="round" />
+                    <polyline points={pts.join(' ')} fill="none" stroke={`var(--series-${k + 1})`} strokeWidth={compact ? 1.5 : 2} strokeLinejoin="round" strokeLinecap="round" />
                     {n <= 24 && !compact && s.values.map((v, i) => (Number.isFinite(v) ? <circle key={i} cx={x(i)} cy={y(v)} r={hover === i ? 5 : 3.5} fill={`var(--series-${k + 1})`} stroke="var(--chart-surface)" strokeWidth="2" /> : null))}
                     {!compact && series.length <= 4 && Number.isFinite(s.values[last]) && (
                       <text x={x(last) + 9} y={y(s.values[last]) + 4} className="end-label">
@@ -799,6 +842,7 @@ export function Chart({ spec, compact = false, width = 640, height, table = true
           </div>
         )}
       </div>
+      {compact && showKey && key}
       {!compact && table && (
         <details className="chart-table">
           <summary>Data table{spec.series.length > 6 ? ` (all ${spec.series.length} series; the chart shows the first 6)` : ''}</summary>
@@ -837,4 +881,86 @@ export function parseChart(content: string | null): ChartSpec | null {
   } catch {
     return null;
   }
+}
+
+// ---------- a page of sections, one shown at a time (Setup, System) ----------
+
+export type PageSection = { id: string; title: ReactNode; body: ReactNode; /** The body starts with a heading of its own: no title over it. */ titled?: boolean; /** A quiet label over this section and the ones after it, until the next label. */ group?: string };
+
+const PHONE_QUERY = '(max-width: 720px)';
+export function usePhone() {
+  const [phone, setPhone] = useState(() => matchMedia(PHONE_QUERY).matches);
+  useEffect(() => {
+    const m = matchMedia(PHONE_QUERY);
+    const f = () => setPhone(m.matches);
+    m.addEventListener('change', f);
+    return () => m.removeEventListener('change', f);
+  }, []);
+  return phone;
+}
+
+function groupSections(sections: PageSection[]) {
+  const out: { group?: string; items: PageSection[] }[] = [];
+  for (const x of sections) {
+    if (x.group || !out.length) out.push({ group: x.group, items: [x] });
+    else out[out.length - 1].items.push(x);
+  }
+  return out;
+}
+
+/**
+ * A page whose sections show one at a time, the selected one in the URL (`base` + its id). Desktop: a sticky menu of
+ * the sections on the left and the section beside it (the first when none is picked). Phone: the list of sections,
+ * then the picked one full width with a link back to the list.
+ */
+export function SectionPage({ title, base, sections, current, className = '' }: { title: string; base: string[]; sections: PageSection[]; current?: string; className?: string }) {
+  const phone = usePhone();
+  const picked = sections.find((x) => x.id === current);
+  const shown = picked ?? (phone ? undefined : sections[0]);
+  const menu = (
+    <nav className="sp-menu" aria-label={title}>
+      {sections.map((x) => (
+        <Fragment key={x.id}>
+          {x.group && <div className="sp-group">{x.group}</div>}
+          <a className={`sp-link ${x === shown ? 'on' : ''}`} href={href(...base, x.id)} aria-current={x === shown ? 'page' : undefined}>
+            {x.title}
+          </a>
+        </Fragment>
+      ))}
+    </nav>
+  );
+  if (phone && !shown)
+    return (
+      <section className={`sp-page sp-list ${className}`}>
+        <PageHeader title={title} />
+        {groupSections(sections).map((g, i) => (
+          <Fragment key={i}>
+            {g.group && <div className="sp-group">{g.group}</div>}
+            <div className="card sp-rows">
+              {g.items.map((x) => (
+                <Row key={x.id} title={x.title} href={href(...base, x.id)} />
+              ))}
+            </div>
+          </Fragment>
+        ))}
+      </section>
+    );
+  return (
+    <section className={`sp-page ${className}`}>
+      {phone ? (
+        <a className="sp-back" href={href(...base)}>
+          <Icon name="back" size={16} /> {title}
+        </a>
+      ) : (
+        <PageHeader title={title} />
+      )}
+      <div className="sp-grid">
+        {!phone && menu}
+        <div className="sp-body" key={shown!.id}>
+          {shown!.titled !== false && <h2 className="sp-title">{shown!.title}</h2>}
+          {shown!.body}
+        </div>
+      </div>
+    </section>
+  );
 }

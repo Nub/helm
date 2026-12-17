@@ -39,16 +39,16 @@ const api = async (path: string, body?: unknown) => {
   if (!r.ok) throw new Error(`${path}: ${r.status} ${JSON.stringify(j)}`);
   return j as any;
 };
-async function until<T>(what: string, fn: () => Promise<T | null | undefined | false> | T | null | undefined | false, ms = 60_000): Promise<T> {
+async function until<T>(what: string, fn: () => Promise<T | null | undefined | false> | T | null | undefined | false, ms = 60_000, detail?: () => Promise<string> | string): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
     const v = await fn();
     if (v) return v;
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}${detail ? `: ${await detail()}` : ''}`);
     await sleep(200);
   }
 }
-const agents = async () => (await api(`/api/projects/${inst.project}`)).agents as { id: string; name: string; status: string; parent_id: string | null }[];
+const agents = async () => (await api(`/api/projects/${inst.project}`)).agents as { id: string; name: string; status: string; parent_id: string | null; status_line?: string; busy_between_turns?: number }[];
 const events = async (agentId: string) => (await api(`/api/agents/${agentId}/events?limit=500`)).events as { id: number; ts: number; kind: string; data: any }[];
 
 /** Listen to /api/stream and record, for each transcript event, how long after its creation it arrived. */
@@ -224,9 +224,11 @@ try {
   ok('a message sent while the runner was down was queued, then delivered and answered when it came back');
 
   // ---- an agent that stopped with an error, resumed from the web service ----
+  let failedId = '';
   {
     await api(`/api/projects/${inst.project}/message`, { text: 'FAIL: try the loader.' });
     const failed = await until('the loader engineer stopped with an error', async () => (await agents()).find((a) => a.parent_id && a.status === 'error'), 60_000);
+    failedId = failed.id;
     const ro = new DatabaseSync(join(inst.data, 'helm.db'), { readOnly: true });
     const entry = await until('its Needs you entry', () => ro.prepare("SELECT id FROM inbox WHERE kind = 'agent_error' AND status = 'open' AND agent_id = ?").get(failed.id) as { id: string } | undefined, 30_000);
     ro.close();
@@ -246,14 +248,19 @@ try {
   // ---- Stop all from the web service stops the agents in the runner ----
   {
     await api(`/api/projects/${inst.project}/message`, { text: 'DEMO: work to stop.' });
-    const busy = await until('an engineer working', async () => (await agents()).find((a) => a.parent_id && a.status === 'working'), 60_000);
+    // The DEMO builder, not the loader engineer, which may still be on its turn after the resume above: the run is
+    // the same each time (the builder stopped mid-worklist continues on Helm's resume note and completes its task).
+    const busy = await until('an engineer working', async () => (await agents()).find((a) => a.parent_id && a.id !== failedId && a.status === 'working' && !a.busy_between_turns), 60_000);
     const res = await fetch(inst.url + `api/projects/${inst.project}/mode`, { method: 'POST', headers: { cookie: inst.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'stop' }) });
     assert.ok(res.ok, `Stop all: ${res.status} ${await res.text()}`);
     await until('the engineer stopped by the runner', async () => (await agents()).find((a) => a.id === busy.id && a.status === 'interrupted'), 15_000);
     const back = await fetch(inst.url + `api/projects/${inst.project}/mode`, { method: 'POST', headers: { cookie: inst.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'resume' }) });
     assert.ok(back.ok, `Resume: ${back.status}`);
-    await until('the agents idle again', async () => !(await agents()).some((a) => a.status === 'working'), 90_000);
-    ok('Stop all, pressed in the web service, stopped the agent mid-turn in the runner; resume let it go on');
+    await until('the agents idle again', async () => !(await agents()).some((a) => a.status === 'working'), 90_000,
+      async () => `still working: ${(await agents()).filter((a) => a.status === 'working').map((a) => `${a.name} (${a.id}, ${a.status}${a.busy_between_turns ? ', between turns' : ''}: ${a.status_line ?? ''})`).join(', ') || 'none now'}`);
+    await until('the stopped builder finishing its task', async () => (await agents()).find((a) => a.id === busy.id && ['done', 'closed'].includes(a.status)), 30_000,
+      async () => { const a = (await agents()).find((x) => x.id === busy.id); const e = (await events(busy.id)).slice(-6).map((x) => `${x.kind}:${JSON.stringify(x.data).slice(0, 120)}`).join(' | '); return `${a?.status} ${a?.status_line ?? ''}; last events: ${e}`; });
+    ok('Stop all, pressed in the web service, stopped the agent mid-turn in the runner; resume let it go on and finish');
   }
 
   // ---- one runner per data directory; what counts as work ----

@@ -125,7 +125,7 @@ export function SnapshotCard({ body, ts }: { body: string; ts: number }) {
   );
 }
 
-const FIELD = { title: 'Title', summary: 'Summary', body: 'Text', tags: 'Tags', section: 'Section' } as const;
+const FIELD = { title: 'Title', summary: 'Summary', body: 'Text', tags: 'Tags', section: 'Section', status: 'Status' } as const;
 const STATUS: Record<Proposal['status'], { label: string; tone: string }> = {
   open: { label: 'Proposed', tone: 'tone-accent' },
   applied: { label: 'Applied', tone: 'tone-applied' },
@@ -166,7 +166,11 @@ export function ProposalCard({ body, ts, projectId }: { body: string; ts: number
         {p.fields.map((f) => (
           <div key={f.field}>
             <span className="label">{FIELD[f.field]}</span>
-            {f.field === 'title' || f.field === 'summary' || f.field === 'body' ? (
+            {f.field === 'status' && f.after === 'dropped' ? (
+              <div className="diff">
+                <ins>Cut from the Spec</ins>
+              </div>
+            ) : f.field === 'title' || f.field === 'summary' || f.field === 'body' ? (
               <DiffText before={f.before} after={f.after} />
             ) : (
               <div className="diff">

@@ -70,8 +70,8 @@ test('ran_fresh: 1 for a task a fresh builder built, 0 for the standing Builder\
   db.run("UPDATE agents SET task_id = ? WHERE id = ?", own.id, builder.id);
   const sub = db.newId('ag');
   db.run("INSERT INTO agents (id, project_id, parent_id, role_id, name, model, task, status, created_at, updated_at, task_id) VALUES (?,?,?,?,?,?,?,'closed',?,?,?)", sub, project.id, freshId, 'subagent', 'Skilled subagent: b', '', '', db.now(), db.now(), along.id);
-  db.run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, who, tier) VALUES (?,?,?,?,?,?,?)", project.id, sub, along.id, 1000, db.now(), 'subagent', 'skilled');
-  db.run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, who, tier) VALUES (?,?,?,?,?,?,?)", project.id, builder.id, own.id, 5000, db.now(), 'builder', 'skilled');
+  db.run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, who, tier, work_in, work_out) VALUES (?,?,?,?,?,?,?,1000,0)", project.id, sub, along.id, 1000, db.now(), 'subagent', 'skilled');
+  db.run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, who, tier, work_in, work_out) VALUES (?,?,?,?,?,?,?,5000,0)", project.id, builder.id, own.id, 5000, db.now(), 'builder', 'skilled');
   tasks.setTaskState(tasks.getTask(along.id)!, 'done', USER, 'merged');
   tasks.setTaskState(tasks.getTask(own.id)!, 'done', USER, 'done');
   const row = (id: string) => db.get('SELECT ran_fresh, tokens FROM task_telemetry WHERE task_id = ?', id)!;

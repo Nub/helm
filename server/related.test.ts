@@ -1,8 +1,10 @@
 import { SCRATCH } from './testenv.ts';
 // Related past work (related.ts): what is chosen, the cap, nothing weak, once per task, create_task and the switch.
 // `node --test server/related.test.ts`.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const db = await import('./db.ts');
 const { defaultStructure } = await import('./structure.ts');
@@ -91,4 +93,24 @@ test('create_task shows the director the related work', async () => {
   const text = res.content[0].text as string;
   assert.ok(!res.isError, text);
   assert.match(text, new RegExp(`Related past work \\(check for overlap\\):\\n- \\[\\[${prior.id}\\]\\] task`));
+});
+
+test('meaning: a past task worded differently is found once rows are embedded (embed.ts), an unrelated one is not', async () => {
+  after(async () => (await import('./embed.ts')).stopEmbedding());
+  // The model's files, downloaded once into a cache shared by test runs (embed.test.ts).
+  process.env.HELM_EMBED_MODEL_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'helm-embed-model');
+  const { buildVectorsNow, stopEmbedding } = await import('./embed.ts');
+  const { resetVecCache } = await import('./vecsearch.ts');
+  const { mk } = setup();
+  const earlier = mk('Keyboard hides the message box on iPhone', 'On the phone the on-screen keyboard covers the chat box, so the user cannot see what they type.');
+  mk('Chart colours for dashboards', 'Pick colour-blind safe series colours for charts.');
+  mk('Rotate the TLS certificate', 'Renew the certificate before it expires.');
+  const now = mk('Text entry hidden behind the onscreen keys on mobile', 'On mobile devices the virtual keys block the compose area.', 'active');
+  assert.ok(!rel.relatedLines(now).join('\n').includes(earlier.id), 'the words alone do not find it');
+  await buildVectorsNow();
+  resetVecCache();
+  const text = rel.relatedLines(now).join('\n');
+  assert.ok(text.includes(`[[${earlier.id}]] task`), text);
+  assert.ok(!text.includes('Chart colours') && !text.includes('TLS'), text);
+  stopEmbedding();
 });

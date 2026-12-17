@@ -147,3 +147,13 @@ test('the batch endpoint: one call for many; a closed one takes its proposed con
   assert.equal((await post({ ids: [x.id], action: 'explode' })).statusCode, 400);
   assert.equal((await post({ ids: [] })).statusCode, 400);
 });
+
+test('a quiet cross-project (peer) thread gets no reminder; a user discussion still does', () => {
+  const { pid } = setup();
+  const user = quiet(pid, 'Mine', 8);
+  const peer = quiet(pid, 'Heads-up from another project', 8);
+  db.run("UPDATE tasks SET system_thread = 'peer' WHERE id = ?", peer.id);
+  rv.checkDiscussions(pid, Date.now());
+  assert.equal(reminders(peer.id).length, 0);
+  assert.equal(reminders(user.id).length, 1);
+});

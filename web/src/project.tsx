@@ -1,5 +1,7 @@
 import { SwitcherButton } from './switcher';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { SessionFoot } from './sessions';
 import { ApiError, api, useAgentEvents, useLive } from './api';
 import type { Agent, AgentEvent, ProjectState } from './api';
 import { InboxCard } from './inbox';
@@ -25,6 +27,9 @@ import { ChatHost, focusChatAt, routeContext } from './chat';
 import { ProjectHome, triageCards } from './home';
 import { SearchShortcut } from './search';
 import { WorkPage, workFilter } from './work';
+import { DiscussionsPage } from './discussions';
+import { GlossaryPage } from './glossary';
+import { ToolsPage } from './projecttools';
 import { Clamp, Composer, Empty, Icon, Markdown, Progress, Sheet, Status, Tag, clock, href, modelLabel, runLabel, useAction, useTick, PlainRefs } from './ui';
 import { DecisionsPage } from './decisions';
 import { ModeChip, StoppedBar } from './projectmode';
@@ -33,13 +38,14 @@ import { HelmUpdate } from './update';
 import type { VersionState } from './update';
 
 /**
- * A project's pages. On a phone the bottom bar is Home, Work, Spec and More (a sheet with the rest and the
- * install-wide pages); every page belongs to exactly one of the four. On desktop the sticky row shows the same
+ * A project's pages. On a phone the bottom bar is Home, Work, Discussions, Spec, Dashboards (when on) and More (a
+ * sheet with the rest and the install-wide pages); every page belongs to exactly one of them. On desktop the sticky row shows the same
  * grouping with More's project pages laid out after a divider. The docked chat bar (chat.tsx) is on every page.
  */
 const MAIN = [
   { id: 'overview', label: 'Home', icon: 'home' },
   { id: 'work', label: 'Work', icon: 'tasks' },
+  { id: 'discussions', label: 'Discussions', icon: 'discuss' },
   { id: 'spec', label: 'Spec', icon: 'spec' },
   // Shown only while the project's Dashboards setting is on (or it has dashboards, or one is open).
   { id: 'dashboards', label: 'Dashboards', icon: 'dashboards' },
@@ -49,6 +55,8 @@ const MORE = [
   { id: 'gallery', label: 'Gallery' },
   { id: 'ship', label: 'Ship' },
   { id: 'agents', label: 'Agents' },
+  { id: 'glossary', label: 'Glossary' },
+  { id: 'tools', label: 'Tools' },
   { id: 'reports', label: 'Reports' },
   { id: 'setup', label: 'Setup' },
 ];
@@ -59,6 +67,12 @@ const MORE = [
  */
 export function movedPage(id: string, tab: string, sub?: string): string | null {
   if (tab === 'knowledge') return href('p', id, 'setup', 'knowledge');
+  // Discussions left Work for a page of their own.
+  if (tab === 'work' && sub === 'discussions') return href('p', id, 'discussions');
+  // The Timeline (once on Work, then a page of its own) and the Project map (once on the Ideas board) are on Home.
+  if (tab === 'timeline') return sub === 'map' ? href('p', id, 'overview', 'map') : href('p', id);
+  if (tab === 'work' && sub === 'timeline') return href('p', id);
+  if ((tab === 'ideas' && sub === 'map') || tab === 'map') return href('p', id, 'overview', 'map');
   if (tab === 'history') return sub ? href('p', id, 'overview', 'journal', sub) : href('p', id, 'overview', 'journal');
   if (tab === 'watches') return href('system', 'watches', id);
   if (tab === 'previews' && !sub) return href('p', id, 'gallery');
@@ -67,7 +81,7 @@ export function movedPage(id: string, tab: string, sub?: string): string | null 
   return null;
 }
 /** Which bottom-bar entry a page belongs to. */
-const sectionOf = (tab: string) => (tab === 'overview' ? 'overview' : tab === 'work' || tab === 'tasks' || tab === 'discussions' ? 'work' : tab === 'spec' || tab === 'dashboards' ? tab : 'more');
+const sectionOf = (tab: string) => (tab === 'overview' ? 'overview' : tab === 'work' || tab === 'tasks' ? 'work' : tab === 'spec' || tab === 'dashboards' || tab === 'discussions' ? tab : 'more');
 
 const FINISHED = ['done', 'closed'];
 
@@ -232,8 +246,9 @@ export function ProjectPage({ id, tab, sub, focus, onNav, version }: { id: strin
         {active === 'request' && <div className="loading">Opening the request…</div>}
         {active === 'chat' && <div className="loading">Opening the chat…</div>}
         {active === 'spec' && <SpecPage s={data} focus={sub} />}
-        {(active === 'work' || active === 'tasks' || active === 'discussions') &&
-          (detail ? <TaskPage key={sub} s={data} taskId={sub!} tab={active === 'discussions' ? 'discussions' : 'tasks'} /> : <WorkPage s={data} filter={workFilter(active, sub)} recent={sub === 'recent'} />)}
+        {(active === 'work' || active === 'tasks') &&
+          (detail ? <TaskPage key={sub} s={data} taskId={sub!} tab="tasks" /> : <WorkPage s={data} filter={workFilter(sub)} recent={sub === 'recent'} />)}
+        {active === 'discussions' && (detail ? <TaskPage key={sub} s={data} taskId={sub!} tab="discussions" /> : <DiscussionsPage s={data} />)}
         {active === 'agents' && (sub ? <AgentDetail s={data} agentId={sub} /> : <Team s={data} page />)}
         {active === 'reports' && <ReportsPage s={data} sub={sub} />}
         {active === 'dashboards' && <DashboardsPage s={data} sub={sub} />}
@@ -241,11 +256,14 @@ export function ProjectPage({ id, tab, sub, focus, onNav, version }: { id: strin
         {active === 'previews' && <div className="loading">Opening the preview…</div>}
         {active === 'gallery' && <GalleryPage s={data} />}
         {active === 'ideas' && <IdeasPage s={data} />}
+        {active === 'glossary' && <GlossaryPage s={data} focus={sub} />}
+        {active === 'tools' && <ToolsPage s={data} focus={sub} />}
         {active === 'setup' && (sub === 'decisions' ? <DecisionsPage s={data} /> : <Setup s={data} focus={sub} />)}
       </div>
       {/* An agent's page has its own composer to that agent; the director's chat bar would cover it. */}
       {!(active === 'agents' && sub) && <ChatHost s={data} page={routeContext(data, active, sub)} />}
       <SearchShortcut s={data} />
+      <SideSession s={data} />
       {more && <MoreSheet s={data} tabs={moreTabs} active={active} reportCount={reportCount} errored={errored} onClose={() => setMore(false)} />}
     </div>
   );
@@ -260,7 +278,14 @@ export function ErrorBadge({ n }: { n: number }) {
   );
 }
 
-/** The phone's More: the project's other pages, then the install-wide ones. */
+/** The session line and Step away in the sidebar's foot (main.tsx `#side-session`), where there is a sidebar. */
+function SideSession({ s }: { s: ProjectState }) {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => setSlot(document.getElementById('side-session')), []);
+  return slot ? createPortal(<SessionFoot s={s} />, slot) : null;
+}
+
+/** The phone's More: the project's other pages, then the install-wide ones, then the session line and Step away. */
 function MoreSheet({ s, tabs, active, reportCount, errored, onClose }: { s: ProjectState; tabs: typeof MORE; active: string; reportCount: number; errored: number; onClose: () => void }) {
   const id = s.project.id;
   return (
@@ -285,13 +310,8 @@ function MoreSheet({ s, tabs, active, reportCount, errored, onClose }: { s: Proj
             <Icon name="chevron" size={16} />
           </a>
         </li>
-        <li>
-          <a href={href('helm')} onClick={onClose}>
-            <img src="/icon.svg" alt="" width={20} height={20} /> <span>Helm: version and updates</span>
-            <Icon name="chevron" size={16} />
-          </a>
-        </li>
       </ul>
+      <SessionFoot s={s} onDone={onClose} />
     </Sheet>
   );
 }
@@ -327,9 +347,12 @@ export function progressLabel(a: Agent): string {
 // ---------- one agent ----------
 
 function AgentDetail({ s, agentId }: { s: ProjectState; agentId: string }) {
-  const agent = s.agents.find((a) => a.id === agentId);
+  const listed = s.agents.find((a) => a.id === agentId);
+  // A past agent beyond the state's first page, or one cut short there: loaded whole (server/pages.ts).
+  const one = useLive<{ agent: Agent }>(!listed || listed.cut ? `/api/agents/${agentId}` : null, (m) => m.type === 'project' && m.projectId === s.project.id);
+  const agent = one.data?.agent ?? listed;
   const { busy, error, run } = useAction();
-  if (!agent) return <Empty title="No such agent" />;
+  if (!agent) return one.error ? <Empty title="No such agent" /> : <div className="loading">Loading…</div>;
   const role = s.project.structure.roles.find((r) => r.id === agent.role_id);
   const parent = s.agents.find((a) => a.id === agent.parent_id);
   const open = s.inbox.filter((i) => i.status === 'open' && i.agent_id === agent.id);
@@ -464,28 +487,25 @@ function Transcript({ agentId, working }: { agentId: string; working: boolean })
   );
 }
 
-const CONSULT_IN = /^<(agent-question|review-request|manager-answer)([^>]*)>\n?([\s\S]*?)\n?<\/\1>\s*$/;
-const VERDICT: Record<string, string> = { accepted: 'accepted', changes_needed: 'changes needed' };
+const CONSULT_IN = /^<(agent-question|manager-answer)([^>]*)>\n?([\s\S]*?)\n?<\/\1>\s*$/;
 
-/** Questions and reviews between an agent and its manager (server/consults.ts), as their own rows. */
+/** Questions between an agent and its manager (server/consults.ts), as their own rows. */
 function ConsultRow({ e, result }: { e: AgentEvent; result?: AgentEvent }) {
   const d = e.data;
   if (e.kind === 'inbound') {
     const m = CONSULT_IN.exec(String(d.text ?? ''));
     if (!m) return null;
-    const verdict = /verdict="([^"]*)"/.exec(m[2])?.[1];
     const label =
-      m[1] === 'agent-question' ? `Question from ${d.from?.name}` : m[1] === 'review-request' ? `Review request from ${d.from?.name}` : `Answer from ${d.from?.name}`;
+      m[1] === 'agent-question' ? `Question from ${d.from?.name}` : `Answer from ${d.from?.name}`;
     // The closing line telling the manager how to answer is for the agent, not the reader.
-    const body = m[3].replace(/^It is about the (task|discussion) [^\n]*\n\n/, '').replace(/\n\n(Answer with message_agent|Review it yourself or spawn a reviewer)[\s\S]*$/, '');
+    const body = m[3].replace(/^It is about the (task|discussion) [^\n]*\n\n/, '').replace(/\n\n(Answer with message_agent)[\s\S]*$/, '');
     return (
       <div className={`ev consult ${m[1] === 'manager-answer' ? 'answer' : 'ask'}`}>
         <span className="label">
           {label}
           {/blocking="true"/.test(m[2]) && m[1] === 'agent-question' && ' · blocking'} · {clock(e.ts)}
         </span>
-        {verdict && <Tag tone={verdict === 'accepted' ? 'st-done' : 'tone-warning'}>{VERDICT[verdict] ?? verdict}</Tag>}
-        <Clamp text={body.replace(/^Review (accepted|changes needed|answered)\.\n\n/, '')} lines={6} />
+        <Clamp text={body} lines={6} />
       </div>
     );
   }
@@ -496,14 +516,13 @@ function ConsultRow({ e, result }: { e: AgentEvent; result?: AgentEvent }) {
     // Clipped; the summary still says enough.
   }
   const name = String(d.name).slice('mcp__helm__'.length);
-  const label = name === 'ask_manager' ? `Asked its manager${input.blocking ? ' · blocking' : ''}` : name === 'request_review' ? 'Asked for review' : `Answered ${/Delivered to "([^"]+)"/.exec(String(result?.data.text ?? ''))?.[1] ?? input.agent ?? ''}`;
-  const text = name === 'ask_manager' ? input.question : name === 'request_review' ? [input.summary, input.where && `Where: ${input.where}`].filter(Boolean).join('\n\n') : input.message;
+  const label = name === 'ask_manager' ? `Asked its manager${input.blocking ? ' · blocking' : ''}` : `Answered ${/Delivered to "([^"]+)"/.exec(String(result?.data.text ?? ''))?.[1] ?? input.agent ?? ''}`;
+  const text = name === 'ask_manager' ? input.question : input.message;
   return (
     <div className="ev consult sent">
       <span className="label">
         {label} · {clock(e.ts)}
       </span>
-      {input.verdict && <Tag tone={input.verdict === 'accepted' ? 'st-done' : 'tone-warning'}>{VERDICT[input.verdict] ?? input.verdict}</Tag>}
       <Clamp text={String(text ?? d.summary ?? '')} lines={6} />
     </div>
   );
@@ -511,7 +530,7 @@ function ConsultRow({ e, result }: { e: AgentEvent; result?: AgentEvent }) {
 
 const isConsult = (e: AgentEvent) =>
   (e.kind === 'inbound' && CONSULT_IN.test(String(e.data.text ?? ''))) ||
-  (e.kind === 'tool' && ['mcp__helm__ask_manager', 'mcp__helm__request_review'].includes(e.data.name)) ||
+  (e.kind === 'tool' && e.data.name === 'mcp__helm__ask_manager') ||
   (e.kind === 'tool' && e.data.name === 'mcp__helm__message_agent' && /"reply_to"/.test(String(e.data.input)));
 
 function EventRow({ e, result, showTools }: { e: AgentEvent; result?: AgentEvent; showTools: boolean }) {

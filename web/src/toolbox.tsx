@@ -803,7 +803,7 @@ export function ProjectToolboxSetup({ s }: { s: ProjectState }) {
     <>
       <h2>Toolbox</h2>
       <p className="small">
-        <a href={href('toolbox')}>Open the Toolbox</a>
+        <a href={href('system', 'tools')}>Add or change tools on the System page</a>
       </p>
       <div className="card tb-setup">
         {!data ? (
@@ -845,7 +845,7 @@ export function AgentToolboxLine({ agent }: { agent: Agent }) {
   }
   return (
     <p className="small tb-agent-line">
-      <a href={href('toolbox')} className="muted">
+      <a href={href('system', 'tools')} className="muted">
         Toolbox
       </a>{' '}
       {rec.items.length === 0 ? (

@@ -168,3 +168,48 @@ test('a bare "stop" or "continue" typed in the thread stops or continues it', as
   await send('continue');
   assert.equal(work.getSpecWork(id)!.stop, 0);
 });
+
+test('Shrink: the Spec page starts it; the director proposes cuts (drop) that the user applies; Helm asks once when the Spec grew', async () => {
+  const { pid, director } = project(true);
+  const { helmTools, toolAccess } = await import('./tools.ts');
+  const { applyProposal, getProposal } = await import('./specdiscuss.ts');
+  const s = structure.defaultStructure();
+  const tools = helmTools(director.id, { spawn: async () => 'no', send: async () => {}, close: async () => {}, markComplete: () => {} } as any, toolAccess(s, director.role_id, null));
+  const call = async (name: string, input: Record<string, unknown>) => {
+    const res: any = await tools.find((x: any) => x.name === name)!.handler(input, {});
+    return { text: res.content[0].text as string, error: !!res.isError };
+  };
+
+  // Two entries, never shrunk: not due yet. Ten more: due, said once.
+  assert.equal(work.shrinkNote(pid), null);
+  for (let i = 0; i < 10; i++) db.run("INSERT INTO docs (id, project_id, kind, title, summary, body, created_at, updated_at) VALUES (?, ?, 'entry', ?, 'S.', '', ?, ?)", `doc_x${i}${pid}`, pid, `Extra ${i}`, db.now(), db.now());
+  assert.match(work.shrinkNote(pid) ?? '', /12 entries[\s\S]*never been shrunk[\s\S]*start_spec_shrink/);
+  assert.equal(work.shrinkNote(pid), null, 'said once per growth step');
+
+  // The director starts one: a discussion with the brief in the result.
+  const started = await call('start_spec_shrink', {});
+  assert.ok(!started.error, started.text);
+  const id = /\[\[(\w+)\]\]/.exec(started.text)![1];
+  assert.match(started.text, /Spec Shrink[\s\S]*merge[\s\S]*drop: true/);
+  assert.equal(work.getSpecWork(id)!.mode, 'shrink');
+  assert.equal(work.getSpecWork(id)!.entries, 12);
+  assert.equal(work.shrinkNote(pid), null, 'not while one is open');
+
+  // A cut card: applying it drops the entry.
+  const cut = await call('propose_doc_edit', { entry: `doc_x0${pid}`, discussion: id, drop: true, rationale: 'Cut: merged into Daily exports.' });
+  assert.ok(!cut.error, cut.text);
+  const prop = getProposal(/prop_\w+/.exec(cut.text)![0])!;
+  assert.deepEqual(JSON.parse(prop.changes), { status: 'dropped' });
+  assert.ok(!('error' in applyProposal(prop, true)));
+  assert.equal(db.get('SELECT status FROM docs WHERE id = ?', `doc_x0${pid}`)!.status, 'dropped');
+  assert.equal(work.shrinkBase(pid).base, 11);
+
+  // The Spec page starts one too.
+  const r = await post(`/api/projects/${pid}/spec-work`, { mode: 'shrink' });
+  assert.equal(r.statusCode, 200, r.body);
+  assert.equal(r.json().id, id, 'the open pass is resumed');
+  assert.equal(work.shrinkDue(11, 13), false);
+  assert.equal(work.shrinkDue(11, 14), true);
+  assert.equal(work.shrinkDue(40, 48), true);
+  assert.equal(work.shrinkDue(40, 47), false);
+});

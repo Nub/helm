@@ -107,8 +107,25 @@ test('a push is VAPID-signed and decrypts to the payload with the subscription k
   assert.equal(got.req.headers.urgency, 'high');
   assert.match(String(got.req.headers.topic), /^[A-Za-z0-9_-]{32}$/);
   assert.equal(got.req.headers.topic, push.pushTopic('needs:x'));
-  assert.deepEqual(JSON.parse(decrypt(got.body, b)), payload);
-  assert.ok(db.get('SELECT last_success_at FROM push_subscriptions WHERE id = ?', row.id)!.last_success_at);
+  const { pid, ...rest } = JSON.parse(decrypt(got.body, b));
+  assert.deepEqual(rest, payload);
+  const after = db.get('SELECT * FROM push_subscriptions WHERE id = ?', row.id)!;
+  assert.ok(after.last_success_at);
+  // The receipt id names the row; the service worker's acks land on it.
+  assert.equal(after.last_pid, pid);
+  assert.ok(pid.startsWith(`${row.id}.`));
+  assert.equal(push.subscriptionView(after).receipts, true);
+  assert.equal(push.subscriptionView(after).last_received_at, null);
+  assert.equal(push.notePushAck(pid, 'received'), true);
+  assert.ok(push.subscriptionView(db.get('SELECT * FROM push_subscriptions WHERE id = ?', row.id)!).last_received_at);
+  assert.equal(push.notePushAck(pid, 'failed', 'TypeError: bad'), true);
+  assert.equal(push.subscriptionView(db.get('SELECT * FROM push_subscriptions WHERE id = ?', row.id)!).last_show_error, 'TypeError: bad');
+  assert.equal(push.notePushAck(pid, 'shown'), true);
+  const shown = push.subscriptionView(db.get('SELECT * FROM push_subscriptions WHERE id = ?', row.id)!);
+  assert.ok(shown.last_shown_at);
+  assert.equal(shown.last_show_error, '');
+  assert.equal(push.notePushAck('push_nope.x', 'shown'), false);
+  assert.equal(push.notePushAck(pid, 'bogus'), false);
   svc.close();
 });
 
@@ -160,6 +177,20 @@ test('a moved subscription keeps its row, name and switch', () => {
   assert.equal(b.label, 'Desk');
   assert.equal(b.enabled, 0);
   assert.equal(b.endpoint, 'https://push.example/new');
+});
+
+test('re-subscribing moves the device\'s own row to the new endpoint and keys, dropping a duplicate', () => {
+  const a = push.saveSubscription({ endpoint: 'https://push.example/dev-old', keys: browser().keys }, '', 'iPhone');
+  db.run("UPDATE push_subscriptions SET label = 'Phone' WHERE id = ?", a.id);
+  // A row already made for the new endpoint (e.g. Enable on a device that lost its id) is folded into the device's.
+  const dup = push.saveSubscription({ endpoint: 'https://push.example/dev-new', keys: browser().keys }, '', 'iPhone');
+  const fresh = browser().keys;
+  const b = push.saveSubscription({ endpoint: 'https://push.example/dev-new', keys: fresh }, '', '', undefined, a.id);
+  assert.equal(b.id, a.id);
+  assert.equal(b.label, 'Phone');
+  assert.equal(b.endpoint, 'https://push.example/dev-new');
+  assert.equal(b.p256dh, fresh.p256dh);
+  assert.equal(db.get('SELECT id FROM push_subscriptions WHERE id = ?', dup.id), undefined);
 });
 
 test('only http(s) push service URLs; payloads over one record are refused', () => {

@@ -3,6 +3,7 @@ import type { Row } from './db.ts';
 import { globMatch } from './tilescope.ts';
 import { namedPaths, ownFiles } from './affects.ts';
 import { USER, addTaskMessage, taskRef } from './tasks.ts';
+import { createRequest } from './requests.ts';
 import { DEFAULT_REASON, DEFAULT_TIER, isTier, tierName, tierUp } from './tiers.ts';
 
 /**
@@ -38,6 +39,36 @@ export function deepTier(tier: string | undefined, deepReason: string | undefine
   }
   if (!line?.trim()) return { error: 'Deep needs tier_reason too: one line on why this task meets that reason. Nothing was changed.' };
   return { reason: `${DEEP_REASONS[deepReason as DeepReason]}: ${line.trim()}` };
+}
+
+/**
+ * A director's `tier: deep` is a proposal: the task keeps its tier and one request asks the user "Run this on Deep
+ * (Fable)?" (Approve or Keep Skilled). Approve runs approveDeep; a tier the user sets on the task page needs none.
+ */
+export function proposeDeep(t: Row, reason: string, agentId: string | null) {
+  const open = all("SELECT payload FROM inbox WHERE task_id = ? AND status = 'open' AND kind = 'question'", t.id);
+  if (open.some((r) => JSON.parse(r.payload || '{}').act?.kind === 'deep_tier')) return;
+  addTaskMessage(t, HELM, `The director proposed Deep (Fable) for this task; it stays at ${tierName(isTier(t.tier) ? t.tier : DEFAULT_TIER)} until the user approves.`, 'state');
+  createRequest({
+    projectId: t.project_id,
+    agentId,
+    kind: 'question',
+    title: 'Run this on Deep (Fable)?',
+    body: `${taskRef(t)}\n\n${reason}`,
+    options: [{ label: 'Approve', detail: 'Run it on Deep (Fable)' }, { label: 'Keep Skilled' }],
+    payload: { recommendation: '', act: { kind: 'deep_tier', target: t.id, option: 'Approve' } },
+    importance: 2,
+    blocking: false,
+    task: t,
+  });
+}
+
+/** The user approved: the task runs at Deep (a running agent takes it at its next turn, runtime.ts). */
+export function approveDeep(taskId: string): string | null {
+  const t = get('SELECT * FROM tasks WHERE id = ?', taskId);
+  if (!t || t.kind !== 'task') return 'That task no longer exists.';
+  if (t.tier !== 'deep') retier(t, 'deep', 'approved by the user');
+  return null;
 }
 
 const HELM = { author: 'system' as const, name: 'Helm' };
@@ -119,12 +150,6 @@ export const tierPinnedError = (t: Row): string | null =>
 
 export const resetRounds = (taskId: string) => run('UPDATE tasks SET rounds_from = ? WHERE id = ?', now(), taskId);
 
-/** Review rounds answered changes_needed on the task since its rounds last started counting. */
-export function reviewRounds(t: Row): number {
-  return Number(get("SELECT COUNT(*) AS n FROM consults WHERE task_id = ? AND kind = 'review' AND verdict = 'changes_needed' AND answered_at >= ?", t.id, t.rounds_from ?? t.started_at ?? 0)?.n ?? 0);
-}
-export const MAX_ROUNDS = 2;
-export const ROUNDS_TEXT = 'Two review rounds at most: accept it, narrow the task (update_task description), or set its tier (update_task tier).';
 
 /**
  * One tier up, with a line in the thread, but never to Deep: a Skilled task stays Skilled, for the director to narrow

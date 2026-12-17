@@ -70,7 +70,7 @@ test('on a disk where no file can grow the runner lock is still taken (a lock fi
   assert.equal(now.stdout.trim(), 'null', `taking the lock failed: ${now.stdout}${now.stderr}`);
 });
 
-test('a session two processes both find ended is ended, and the director told, once', async () => {
+test('a session two processes both find ended is ended once, and nobody is woken for it', async () => {
   const sessions = await import('./sessions.ts');
   const id = db.newId('pr');
   run('INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)', id, 's', mkdtempSync(join(SCRATCH, 'proj-')), 'Build', 'auto', JSON.stringify(defaultStructure()), db.now(), db.now());
@@ -83,7 +83,8 @@ test('a session two processes both find ended is ended, and the director told, o
   // The web service (stepping away) and the runner (its timer, holding the same row read a moment before) both end it.
   sessions.endSession(open, 'stepped_away', db.now());
   sessions.endSession(open, 'idle', db.now());
-  assert.equal(notes.length, 1, 'one note to the director');
+  assert.equal(notes.length, 0, 'no note to the director: Helm writes the record (sessions.ts)');
+  assert.ok(get('SELECT summary FROM sessions WHERE id = ?', open.id)!.summary, 'the record is written');
   assert.equal(get('SELECT ended_reason FROM sessions WHERE id = ?', open.id)!.ended_reason, 'stepped_away', 'the first end stands');
 });
 

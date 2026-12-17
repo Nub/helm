@@ -2,8 +2,8 @@
 // shapes as a fallback. Pure functions (no React, no DOM), so refs.test.ts runs them under plain Node.
 // The server side (ids, lookup, the find tool) is server/refs.ts.
 
-export const REF_PREFIXES = ['task', 'disc', 'doc', 'pv', 'rp', 'ag', 'att', 'tb', 'host'] as const;
-export const PAGES = ['overview', 'tasks', 'discussions', 'spec', 'knowledge', 'dashboards', 'releases', 'ship', 'previews', 'history', 'setup', 'agents', 'reports', 'hosts', 'toolbox', 'helm'] as const;
+export const REF_PREFIXES = ['task', 'disc', 'doc', 'pv', 'rp', 'ag', 'att', 'tb', 'host', 'term', 'tool'] as const;
+export const PAGES = ['overview', 'tasks', 'discussions', 'spec', 'knowledge', 'dashboards', 'releases', 'ship', 'previews', 'history', 'setup', 'agents', 'reports', 'hosts', 'toolbox', 'helm', 'glossary', 'tools'] as const;
 export type Page = (typeof PAGES)[number];
 
 const ID = `(?:${REF_PREFIXES.join('|')})_[0-9a-f]{10}`;
@@ -40,7 +40,7 @@ export function refIds(text: string): string[] {
 /** What a chip shows; mirrors RefInfo in server/refs.ts. */
 export type RefInfo = {
   id: string;
-  kind: 'task' | 'discussion' | 'doc' | 'preview' | 'report' | 'agent' | 'attachment' | 'toolbox' | 'host';
+  kind: 'task' | 'discussion' | 'doc' | 'preview' | 'report' | 'agent' | 'attachment' | 'toolbox' | 'host' | 'term' | 'tool';
   title: string;
   state: string;
   project_id: string | null;
@@ -53,24 +53,25 @@ export type Resolve = (id: string) => RefInfo | null | undefined;
 
 const PAGE_LABEL: Record<Page, string> = {
   overview: 'Overview', tasks: 'Tasks', discussions: 'Discussions', spec: 'Spec', knowledge: 'Knowledge', dashboards: 'Dashboards', releases: 'Releases', ship: 'Ship', previews: 'Previews', history: 'History', setup: 'Setup',
-  agents: 'Agents', reports: 'Reports', hosts: 'Hosts', toolbox: 'Toolbox', helm: 'Helm updates',
+  agents: 'Agents', reports: 'Reports', hosts: 'Hosts', toolbox: 'Toolbox', helm: 'Helm updates', glossary: 'Glossary', tools: 'Tools',
 };
 /** Pages outside any project. */
 const GLOBAL_PAGES: Page[] = ['hosts', 'toolbox', 'helm'];
 /**
- * Pages folded into others: where an old [[page:…]] link lands now (Releases a section of Ship, Hosts a section of System, History the journal at
+ * Pages folded into others: where an old [[page:…]] link lands now (Releases a section of Ship, Hosts and the Toolbox sections of the Helm page, History the journal at
  * the bottom of Home, Knowledge a section of Setup, Previews on their tasks and found from Home's search).
  */
 const MOVED: Partial<Record<Page, string>> = { releases: 'ship', hosts: 'system/hosts', toolbox: 'system/tools', previews: 'gallery', history: 'overview/journal', knowledge: 'setup/knowledge' };
 
 export function pageHref(page: Page, projectId: string | null): string | null {
   if (page === 'hosts' || page === 'toolbox') return `#/${MOVED[page]}`;
+  if (page === 'helm') return '#/system/update';
   if (GLOBAL_PAGES.includes(page)) return `#/${page}`;
   return projectId ? `#/p/${encodeURIComponent(projectId)}/${MOVED[page] ?? page}` : null;
 }
 
 const KIND_WORD: Record<string, string> = {
-  task: 'Task', disc: 'Discussion', doc: 'Spec entry', pv: 'Preview', rp: 'Report', ag: 'Agent', att: 'File', tb: 'Toolbox item', host: 'Host',
+  task: 'Task', disc: 'Discussion', doc: 'Spec entry', pv: 'Preview', rp: 'Report', ag: 'Agent', att: 'File', tb: 'Toolbox item', host: 'Host', term: 'Term', tool: 'Tool',
 };
 export const kindWord = (id: string) => KIND_WORD[id.split('_')[0]] ?? 'Item';
 
@@ -97,11 +98,11 @@ export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', 
 
 /** Icon per kind: names in ui.tsx's icon set. */
 export const KIND_ICON: Record<string, string> = {
-  task: 'tasks', discussion: 'discuss', doc: 'spec', preview: 'previews', report: 'reports', agent: 'agents', attachment: 'file', toolbox: 'toolbox', host: 'hosts',
+  task: 'tasks', discussion: 'discuss', doc: 'spec', preview: 'previews', report: 'reports', agent: 'agents', attachment: 'file', toolbox: 'toolbox', host: 'hosts', term: 'knowledge', tool: 'terminal',
   overview: 'overview', tasks: 'tasks', discussions: 'discuss', spec: 'spec', knowledge: 'knowledge', dashboards: 'dashboards', releases: 'ship', ship: 'ship', previews: 'previews', history: 'history', setup: 'setup', agents: 'agents', reports: 'reports',
-  hosts: 'hosts', helm: 'home',
+  hosts: 'hosts', helm: 'home', glossary: 'knowledge', tools: 'terminal',
 };
-const PREFIX_KIND: Record<string, string> = { task: 'task', disc: 'discussion', doc: 'doc', pv: 'preview', rp: 'report', ag: 'agent', att: 'attachment', tb: 'toolbox', host: 'host' };
+const PREFIX_KIND: Record<string, string> = { task: 'task', disc: 'discussion', doc: 'doc', pv: 'preview', rp: 'report', ag: 'agent', att: 'attachment', tb: 'toolbox', host: 'host', term: 'term', tool: 'tool' };
 
 export type ChipEnv = { resolve: Resolve; projectId: string | null; icon: (name: string) => string };
 

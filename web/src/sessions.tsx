@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { useLive } from './api';
+import { api, useLive } from './api';
 import type { ProjectState, Task } from './api';
 import type { ThreadLine } from './thread';
-import { ClampBox, Empty, Markdown, PlainRefs, href, useTick } from './ui';
-import { span, timeOfDay } from './time';
+import { ClampBox, Empty, Markdown, PlainRefs, href, useAction, useTick } from './ui';
+import { span, timeOfDay, when } from './time';
 
 /**
  * Sessions (server/sessions.ts): stretches when the user worked with the director, and the away periods between
@@ -47,7 +47,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 // ---------- task timing ----------
 
-type Timed = Pick<Task, 'state' | 'awaiting_review' | 'review_agent' | 'stalled'> & { held?: boolean; started_at?: number | null; finished_at?: number | null; active_ms?: number | null; active_since?: number | null; work_ms?: number | null; work_since?: number | null };
+type Timed = Pick<Task, 'state' | 'awaiting_review' | 'review_agent' | 'stalled' | 'stuck_since'> & { held?: boolean; started_at?: number | null; finished_at?: number | null; active_ms?: number | null; active_since?: number | null; work_ms?: number | null; work_since?: number | null };
 
 /** Active time so far, including the current stretch. */
 export const activeMs = (t: Timed, at = Date.now()) => (t.active_ms ?? 0) + (t.active_since ? Math.max(0, at - t.active_since) : 0);
@@ -63,10 +63,12 @@ export const workText = (t: Timed) => { const w = workMs(t); return w == null ? 
 export function TaskTiming({ t, className = '' }: { t: Timed; className?: string }) {
   useTick(t.work_since ? 30_000 : 600_000);
   if (t.state === 'active' && t.awaiting_review) {
-    return <span className={`task-timing task-review small ${className}`}>Finished by {t.review_agent ?? 'its agent'} · awaiting review{t.started_at ? ` · took ${workText(t)}` : ''}</span>;
+    return <span className={`task-timing task-review small ${className}`}>Finished by {t.review_agent ?? 'its agent'} · not settled{t.started_at ? ` · took ${workText(t)}` : ''}</span>;
   }
   // The project winds down or is stopped and nobody works on it (server/projectmode.ts): no running clock.
   if (t.state === 'active' && t.held) return <span className={`task-timing small ${className}`}>Held{t.started_at ? ` · ${workText(t)} so far` : ''}</span>;
+  // Its agent is mid-turn and silent, still after Helm poked it (server/watchdog.ts).
+  if (t.state === 'active' && t.stuck_since) return <span className={`task-timing task-stalled small ${className}`}>Silent {duration(Date.now() - t.stuck_since)}</span>;
   if (t.state === 'active' && t.stalled) return <span className={`task-timing task-stalled small ${className}`}>Stalled: nobody is working on this</span>;
   if (!t.started_at) return null;
   let text: string;
@@ -221,7 +223,8 @@ export function SessionHistory({ s, focus }: { s: ProjectState; focus?: string }
               // A plain automatic line already says what the counts would.
               <p className="period-summary muted"><PlainRefs text={p.summary} />{p.counts.open > 0 && <span className="needs"> {p.counts.open} still open.</span>}</p>
             ) : p.summary ? (
-              <ClampBox className={`period-summary ${p.summary_by === 'auto' ? 'muted' : ''}`} lines={6}>
+              // Helm's record (summary_by helm), or the record with the director's note under it.
+              <ClampBox className="period-summary" lines={6}>
                 <Markdown text={p.summary} />
               </ClampBox>
             ) : null}
@@ -230,5 +233,34 @@ export function SessionHistory({ s, focus }: { s: ProjectState; focus?: string }
         );
       })}
     </ol>
+  );
+}
+
+// ---------- the session now, with Step away ----------
+
+/**
+ * The session or away period going on now, as one muted line that opens it in the journal, and Step away (ending the
+ * session by hand) while in a session. Not on Home: in the More sheet on a phone and the sidebar's foot on wider
+ * screens (project.tsx).
+ */
+export function SessionFoot({ s, onDone }: { s: ProjectState; onDone?: () => void }) {
+  useTick();
+  const pid = s.project.id;
+  const periods = useLive<{ periods: Period[] }>(`/api/projects/${pid}/sessions?limit=6`, (m) => m.type === 'project' && m.projectId === pid).data?.periods;
+  const { busy, run } = useAction();
+  const now = periods?.find((x) => x.end == null);
+  if (!now) return null;
+  const text = [`${now.kind === 'session' ? 'Session' : 'Away'} since ${when(now.start)}`, duration(Date.now() - now.start)].join(' · ');
+  return (
+    <div className="sess-foot muted small">
+      <a className="sess3-line" href={href('p', pid, 'overview', 'journal', now.id)} title="Open in the journal" onClick={onDone}>
+        <span className="one-line">{text}</span>
+      </a>
+      {s.presence?.state === 'session' && (
+        <button className="btn small quiet step-away" title="End the session now and let the director carry on alone" disabled={busy} onClick={() => run(() => api(`/api/projects/${pid}/away`, { method: 'POST' }))}>
+          Step away
+        </button>
+      )}
+    </div>
   );
 }

@@ -27,32 +27,66 @@ function absolute(url) {
 // so only other browsers may skip one; they do when a focused window already shows the item.
 const MAY_SKIP = /Chrome\/|Firefox\//.test(self.navigator.userAgent);
 
+/** Delivery receipt for Setup (server/notifyapi.ts /api/push/ack): never holds up or breaks showing the push. */
+function ack(pid, stage, error) {
+  if (typeof pid !== 'string' || !pid) return Promise.resolve();
+  return fetch('/api/push/ack', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pid, stage, error: error ? String(error).slice(0, 300) : undefined }),
+  }).catch(() => {});
+}
+
 self.addEventListener('push', (event) => {
   let data = {};
   try {
     data = event.data ? event.data.json() : {};
   } catch (_) {
-    data = { title: 'Helm', body: event.data ? event.data.text() : '' };
+    try {
+      data = { title: 'Helm', body: event.data ? event.data.text() : '' };
+    } catch (_) {}
   }
+  if (!data || typeof data !== 'object') data = {};
   const url = absolute(data.url);
+  const received = ack(data.pid, 'received');
   event.waitUntil(
     (async () => {
-      await setBadge(data.badge);
       if (MAY_SKIP && data.url && data.url !== '#/') {
-        const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-        if (windows.some((c) => c.focused && c.visibilityState === 'visible' && c.url.startsWith(url))) return;
+        try {
+          const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+          if (windows.some((c) => c.focused && c.visibilityState === 'visible' && c.url.startsWith(url))) {
+            await Promise.all([received, setBadge(data.badge)]);
+            return;
+          }
+        } catch (_) {}
       }
-      await self.registration.showNotification(data.title || 'Helm', {
-        body: data.body || '',
-        tag: data.tag || undefined,
-        // A replacement of a burst ("3 tasks finished") alerts again only when something urgent is in it.
-        renotify: !!(data.tag && data.urgent),
-        requireInteraction: !!data.urgent,
-        icon: ICON,
-        badge: ICON,
-        timestamp: data.ts || Date.now(),
-        data: { url },
-      });
+      // Show first, everything else after: a push that ends without a notification counts against the site on iOS
+      // (Safari revokes it after a few), so nothing (the badge, the receipt) may delay or skip this.
+      let stage = 'shown';
+      let error;
+      try {
+        await self.registration.showNotification(data.title || 'Helm', {
+          body: data.body || '',
+          tag: data.tag || undefined,
+          // A replacement of a burst ("3 tasks finished") alerts again only when something urgent is in it.
+          renotify: !!(data.tag && data.urgent),
+          requireInteraction: !!data.urgent,
+          icon: ICON,
+          badge: ICON,
+          timestamp: data.ts || Date.now(),
+          data: { url },
+        });
+      } catch (err) {
+        stage = 'failed';
+        error = (err && (err.name || '') + ': ' + (err.message || '')) || String(err);
+        // The plainest notification there is, so the push is still a visible one.
+        try {
+          await self.registration.showNotification(data.title || 'Helm', { body: data.body || '', data: { url } });
+        } catch (_) {}
+      }
+      await Promise.all([received, setBadge(data.badge)]);
+      await ack(data.pid, stage, error);
     })(),
   );
 });

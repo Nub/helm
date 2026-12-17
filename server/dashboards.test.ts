@@ -188,11 +188,11 @@ test('complete_task names exactly the affected tile, with the knowledge ask in t
   const before = { chart: built(chart), cave: built(pics.cave), desert: built(pics.desert), cost: built(cost) };
   const at = toolsFor(agent);
   const first = await at('complete_task', { summary: 'done' });
-  assert.match(first.text, /^Not completed yet\. Two things before you finish:/);
+  assert.match(first.text, /^Not completed yet\. Before you finish:\n1\. Dashboard tiles/);
   assert.match(first.text, /"forest" \[tile_/);
   assert.match(first.text, /levels\/forest\/scene\.txt/);
   assert.match(first.text, /node scripts\/shot\.js forest/, 'the recipe is in the ask');
-  assert.match(first.text, /2\. Knowledge: record what cost you time/);
+  assert.match(first.text, /\n2\. Record what this task taught you/);
   for (const other of ['"cave"', '"desert"', '"Draw calls"', '"Frame cost"']) assert.ok(!first.text.includes(other), `${other} is not asked`);
   assert.ok(db.get('SELECT stale FROM tiles WHERE id = ?', pics.forest.id)!.stale, 'the affected tile shows Stale');
   // Still unanswered: asked again, but the knowledge ask is not repeated.
@@ -233,7 +233,7 @@ test('a task that touches nothing relevant is asked nothing', async () => {
   const { agent } = worker('readme');
   write(repo, 'README.md', 'docs only\n');
   git(repo, 'commit', '-qam', 'readme');
-  assert.ok(done(await toolsFor(agent)('complete_task', { summary: 'done', nothing_to_record: true })));
+  assert.ok(done(await toolsFor(agent)('complete_task', { summary: 'done', nothing_learned: true })));
   assert.equal(db.get('SELECT COUNT(*) AS n FROM tile_checks WHERE task_id = ?', agent.task_id)!.n, 0);
 });
 
@@ -243,7 +243,7 @@ test('an expensive tile goes Stale and to the director, not to the worker', asyn
   write(repo, 'profile/settings.txt', 'ultra\n');
   git(repo, 'commit', '-qam', 'profile');
   sent.length = 0;
-  assert.ok(done(await toolsFor(agent)('complete_task', { summary: 'done', nothing_to_record: true })));
+  assert.ok(done(await toolsFor(agent)('complete_task', { summary: 'done', nothing_learned: true })));
   assert.match(JSON.parse(db.get('SELECT stale FROM tiles WHERE id = ?', cost.id)!.stale).reason, /profile\/settings\.txt/);
   assert.ok(sent.some((s) => s.to === director.id && /expensive/.test(s.text) && /Frame cost/.test(s.text)));
   assert.equal(scope.taskScope(task.id)!.rows[0].status, 'expensive');
@@ -315,7 +315,7 @@ test('the setting off: no tools, no ask, no prompt section', async () => {
   setSetting(project.id, 'dashboards', false);
   const at = toolsFor(agent);
   assert.match((await at('list_dashboards', {})).text, /Dashboards are off/);
-  assert.ok(done(await at('complete_task', { summary: 'done', nothing_to_record: true })));
+  assert.ok(done(await at('complete_task', { summary: 'done', nothing_learned: true })));
   const structure = defaultStructure();
   const role = structure.roles.find((r) => r.id === agent.role_id)!;
   assert.ok(!buildSystemPrompt(project, structure, role, agent, director).includes('update_tile'));

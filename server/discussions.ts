@@ -83,7 +83,12 @@ const like = (q: string) => `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
  */
 /** Standing request holders with requests pending on the user: shown under Needs you, never as discussions. */
 export function requestHolders(projectId: string): Row[] {
-  return all("SELECT * FROM tasks WHERE project_id = ? AND requests_agent_id IS NOT NULL AND EXISTS (SELECT 1 FROM inbox i WHERE i.task_id = tasks.id AND i.status = 'open') ORDER BY updated_at DESC", projectId).map((d) => discussionView(d));
+  return all("SELECT * FROM tasks WHERE project_id = ? AND (requests_agent_id IS NOT NULL OR system_thread = 'helm') AND EXISTS (SELECT 1 FROM inbox i WHERE i.task_id = tasks.id AND i.status = 'open') ORDER BY updated_at DESC", projectId).map((d) => discussionView(d));
+}
+
+/** Threads with other projects' directors (crossproject.ts), not archived, latest first: the From other projects view. */
+export function peerThreads(projectId: string): Row[] {
+  return all("SELECT * FROM tasks WHERE project_id = ? AND system_thread = 'peer' AND state != 'archived' ORDER BY updated_at DESC LIMIT 200", projectId).map((d) => discussionView(d));
 }
 
 /** Where a discussion sorts in the list: waiting on the user's reply, open, stale, closed, archived. */
@@ -211,6 +216,16 @@ export function turnDiscussion(agentId: string): Row | undefined {
     if (d && isDiscussion(d) && d.state === 'open') return d;
   }
   return undefined;
+}
+
+/**
+ * Whether the user wrote to the agent in its current turn (an inbound message from the user since its last result).
+ * A discussion starts only from the user: the director's create_discussion files the user's own topic, so it is
+ * refused in a turn nothing the user wrote started (a report, a reminder, another project's message).
+ */
+export function userTurn(agentId: string): boolean {
+  const last = get("SELECT MAX(id) AS id FROM events WHERE agent_id = ? AND kind = 'result'", agentId)?.id ?? 0;
+  return !!get("SELECT 1 AS x FROM events WHERE agent_id = ? AND kind = 'inbound' AND id > ? AND json_extract(data, '$.from.kind') = 'user' LIMIT 1", agentId, last);
 }
 
 export function reopenDiscussion(d: Row, by: Author, why = '') {

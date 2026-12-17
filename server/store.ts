@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { duplicateNote, parseRecipe, recipeJson } from './previews.ts';
+import type { PreviewRecipe } from './previews.ts';
 import { extname, isAbsolute, join, resolve } from 'node:path';
 import { bus } from './bus.ts';
 import { ARTIFACT_DIR } from './config.ts';
 import { copyFileAtomic, writeFileAtomic } from './safefs.ts';
 import { all, get, newId, now, run, tx } from './db.ts';
+import { openRequestRows } from './reqstate.ts';
 import type { Row } from './db.ts';
 import { formatRequestText, splitAction } from './reqformat.ts';
 import { errorPayload, resumesText } from './errorview.ts';
@@ -140,9 +143,9 @@ export function listEvents(agentId: string, before: number | null, limit: number
 
 // ---------- journal ----------
 
-export function addJournal(projectId: string, agentId: string | null, kind: string, title: string, body = '', taskId: string | null = null, docId: string | null = null) {
+export function addJournal(projectId: string, agentId: string | null, kind: string, title: string, body = '', taskId: string | null = null, docId: string | null = null, specNote = '') {
   const project = getProject(projectId);
-  run('INSERT INTO journal (project_id, agent_id, kind, phase, title, body, ts, task_id, doc_id) VALUES (?,?,?,?,?,?,?,?,?)', projectId, agentId, kind, project?.phase ?? '', title, body, now(), taskId, docId);
+  run('INSERT INTO journal (project_id, agent_id, kind, phase, title, body, ts, task_id, doc_id, spec_note) VALUES (?,?,?,?,?,?,?,?,?,?)', projectId, agentId, kind, project?.phase ?? '', title, body, now(), taskId, docId, specNote);
   touchProject(projectId);
 }
 
@@ -181,6 +184,8 @@ export type PreviewInput = {
   key?: string;
   /** A new preview whatever its title (a proposal option pinned by hand). */
   fresh?: boolean;
+  /** How it was captured (server/previews.ts); a new version without one keeps the earlier version's. */
+  recipe?: PreviewRecipe;
 };
 
 /** Resolves a path an agent gave and checks it is a file of a sensible size. */
@@ -297,7 +302,7 @@ export function previewVersions(id: string): Row[] | null {
   const head = get('SELECT p.*, a.name AS agent_name FROM previews p LEFT JOIN agents a ON a.id = p.agent_id WHERE p.id = ?', id);
   if (!head) return null;
   const older = all('SELECT v.*, a.name AS agent_name FROM preview_versions v LEFT JOIN agents a ON a.id = v.agent_id WHERE v.preview_id = ? ORDER BY v.version', id);
-  const shape = (r: Row, version: number) => ({ id, version, project_id: head.project_id, task_id: head.task_id, agent_id: r.agent_id, agent_name: r.agent_name ?? null, kind: r.kind, title: r.title, caption: r.caption, file: r.file, content: r.content, commit_sha: r.commit_sha ?? null, created_at: r.created_at });
+  const shape = (r: Row, version: number) => ({ id, version, project_id: head.project_id, task_id: head.task_id, agent_id: r.agent_id, agent_name: r.agent_name ?? null, kind: r.kind, title: r.title, caption: r.caption, file: r.file, content: r.content, commit_sha: r.commit_sha ?? null, recipe: parseRecipe(r.recipe), created_at: r.created_at });
   return [...older.map((r) => shape(r, r.version)), shape(head, head.version ?? older.length + 1)];
 }
 
@@ -311,7 +316,7 @@ export function deletePreviewVersionFiles(previewId: string) {
   run('DELETE FROM preview_versions WHERE preview_id = ?', previewId);
 }
 
-export function addPreview(project: Row, agentId: string | null, input: PreviewInput): { id: string; note?: string; version?: number } | { error: string } {
+export function addPreview(project: Row, agentId: string | null, input: PreviewInput): { id: string; note?: string; version?: number; recipe?: PreviewRecipe | null } | { error: string } {
   // Files are named for this post (a new version never overwrites an earlier one's files).
   const id = newId('pv');
   let kind = input.kind ?? '';
@@ -385,29 +390,34 @@ export function addPreview(project: Row, agentId: string | null, input: PreviewI
 
   // The agent's turn count, constant through a turn: the previews of one turn are one burst (pins.ts autoPin).
   const turn = agentId ? ((get('SELECT turns FROM agents WHERE id = ?', agentId)?.turns as number | undefined) ?? null) : null;
-  const commit = headCommit(project.path);
+  const given = recipeJson(input.recipe);
+  // The commit shot: the recipe's (agents shoot in their worktrees), else the main checkout's HEAD.
+  const commit = parseRecipe(given)?.commit ?? headCommit(project.path);
   const key = input.key?.trim() || null;
   const head = previewToVersion(input.task_id, input.title, input.key, input.fresh);
+  const recipe = given ?? ((head?.recipe as string | null | undefined) || null);
   if (head) {
     // A new version under the same id: the current one is kept as an earlier version, the row becomes the new one.
     const version = Number(head.version ?? 1) + 1;
     tx(() => {
       run(
-        'INSERT INTO preview_versions (preview_id, version, agent_id, kind, title, caption, file, content, source, commit_sha, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-        head.id, head.version ?? 1, head.agent_id, head.kind, head.title, head.caption, head.file, head.content, head.source, head.commit_sha ?? null, head.created_at,
+        'INSERT INTO preview_versions (preview_id, version, agent_id, kind, title, caption, file, content, source, commit_sha, recipe, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        head.id, head.version ?? 1, head.agent_id, head.kind, head.title, head.caption, head.file, head.content, head.source, head.commit_sha ?? null, head.recipe ?? null, head.created_at,
       );
       run(
-        'UPDATE previews SET agent_id = ?, kind = ?, title = ?, caption = ?, file = ?, content = ?, source = ?, created_at = ?, turn = ?, commit_sha = ?, version = ?, first_at = COALESCE(first_at, ?), pkey = COALESCE(?, pkey) WHERE id = ?',
-        agentId, kind, input.title, input.caption ?? '', file, content, source, now(), turn, commit, version, head.created_at, key, head.id,
+        'UPDATE previews SET agent_id = ?, kind = ?, title = ?, caption = ?, file = ?, content = ?, source = ?, created_at = ?, turn = ?, commit_sha = ?, recipe = ?, version = ?, first_at = COALESCE(first_at, ?), pkey = COALESCE(?, pkey) WHERE id = ?',
+        agentId, kind, input.title, input.caption ?? '', file, content, source, now(), turn, commit, recipe, version, head.created_at, key, head.id,
       );
     });
     touchProject(project.id);
-    return { id: head.id, version, ...(note ? { note } : {}) };
+    return { id: head.id, version, recipe: parseRecipe(recipe), ...(note ? { note } : {}) };
   }
   run(
-    'INSERT INTO previews (id, project_id, agent_id, kind, title, caption, file, content, source, created_at, task_id, turn, pkey, commit_sha, first_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    id, project.id, agentId, kind, input.title, input.caption ?? '', file, content, source, now(), input.task_id ?? null, turn, key, commit, now(),
+    'INSERT INTO previews (id, project_id, agent_id, kind, title, caption, file, content, source, created_at, task_id, turn, pkey, commit_sha, recipe, first_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    id, project.id, agentId, kind, input.title, input.caption ?? '', file, content, source, now(), input.task_id ?? null, turn, key, commit, recipe, now(),
   );
+  // A keyless post whose title nearly repeats an earlier one on the task: say which key would have made it a version.
+  if (!key && !input.fresh) note = [note, duplicateNote(input.task_id, input.title, id)].filter(Boolean).join(' ');
   touchProject(project.id);
   return note ? { id, note } : { id };
 }
@@ -434,6 +444,8 @@ export function runningTier(a: Row, structure?: Structure): { run_tier: string; 
     id = agentTier(a, { root: !a.parent_id && a.role_id === s.root, quick: !!a.quick, areaTier: role?.tier ?? (role ? nearestTier(role.model, role.effort) : nearestTier(a.model, '')) });
   }
   const t = tierOf(id);
+  // A GPT builder (gptbuilder.ts) keeps its tier for the task, and runs on Codex's model.
+  if (a.backend === 'gpt') return { run_tier: t.id, run_tier_name: tierName(t.id), run_model: String(a.model || 'gpt'), run_effort: '' };
   return { run_tier: t.id, run_tier_name: tierName(t.id), run_model: t.model, run_effort: t.effort };
 }
 
@@ -518,18 +530,23 @@ export function agentView(row: Row, structure?: Structure): Row {
   return { ...a, checklist, progress: progressOn(a.task_id, checklist, a.progress), resume_text: resumesText(a.resume_at, a.project_id), tokens: agentTokens(a.id), ...runningTier(a, structure) };
 }
 
+/** The project and its Spec and requests; the API adds the first pages of its lists (pages.ts projectStateView). */
 export function projectState(projectId: string) {
   const project = getProject(projectId);
   if (!project) return null;
   return {
     project: { ...project, structure: JSON.parse(project.structure) },
-    agents: all('SELECT * FROM agents WHERE project_id = ? ORDER BY created_at', projectId).map((a) => agentView(a, JSON.parse(project.structure))),
     docs: all("SELECT d.*, (SELECT COUNT(*) FROM attachments a WHERE a.owner_kind = 'doc' AND a.owner_id = d.id) AS attach_count FROM docs d WHERE d.project_id = ? ORDER BY d.importance DESC, d.updated_at DESC", projectId),
-    inbox: all("SELECT * FROM inbox WHERE project_id = ? AND status != 'held' AND (decided_by IS NULL OR decided_by != 'auto') ORDER BY created_at DESC LIMIT 300", projectId).map(inboxView),
-    previews: all('SELECT * FROM previews WHERE project_id = ? ORDER BY created_at DESC LIMIT 500', projectId).map(withFeedback),
+    inbox: projectInbox(projectId),
     preview_aliases: previewAliases(projectId),
-    journal: all('SELECT * FROM journal WHERE project_id = ? ORDER BY ts DESC LIMIT 500', projectId),
   };
+}
+
+/** The project's latest requests, and every open one however old (reqstate.ts openRequestRows, as the global Home lists them). */
+function projectInbox(projectId: string): Row[] {
+  const recent = all("SELECT * FROM inbox WHERE project_id = ? AND status != 'held' AND (decided_by IS NULL OR decided_by != 'auto') ORDER BY created_at DESC LIMIT 30", projectId);
+  const seen = new Set(recent.map((r) => r.id));
+  return [...recent, ...openRequestRows({ projectId }).filter((r) => !seen.has(r.id))].map(inboxView);
 }
 
 export function inboxView(r: Row): Row {

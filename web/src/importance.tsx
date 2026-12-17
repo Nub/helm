@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { useDragReorder } from './drag';
 import { api } from './api';
-import type { Budget, ImportanceChange, ImportanceLimits, ProjectState } from './api';
+import type { Budget, ImportanceChange, ProjectState } from './api';
 import { Icon, ago, useAction } from './ui';
 
 /**
@@ -129,56 +129,6 @@ export function ImportanceControl({ id, level, reason, pinned, what }: { id: str
         <span className="muted small">Agents will leave this {what}'s level as you set it.</span>
       </div>
       {error && <p className="error-text">{error}</p>}
-    </div>
-  );
-}
-
-/** Every open goal and design by tier, in priority order: drag or step to reorder, across tiers to change the level. */
-/** Setup: the per-project limits for Critical and High, for Spec entries and for tasks. */
-export function ImportanceLimitsCard({ s }: { s: ProjectState }) {
-  const [form, setForm] = useState<ImportanceLimits>(s.limits);
-  const { busy, error, run } = useAction();
-  const dirty = JSON.stringify(form) !== JSON.stringify(s.limits);
-  const field = (k: keyof ImportanceLimits, label: string) => (
-    <label>
-      {label}
-      <input type="number" min={0} max={k.endsWith('min') ? 50 : 100} value={form[k]} onChange={(e) => setForm({ ...form, [k]: Number(e.target.value) })} />
-    </label>
-  );
-  return (
-    <div className="card form imp-limits">
-      <p className="muted small">
-        Now: Spec{' '}
-        {s.budget.critical.count}/{s.budget.critical.cap} Critical, {s.budget.high.count}/{s.budget.high.cap} High · Tasks {s.taskBudget.critical.count}/{s.taskBudget.critical.cap} Critical, {s.taskBudget.high.count}/
-        {s.taskBudget.high.cap} High.
-      </p>
-      <fieldset>
-        <legend>Spec: open entries</legend>
-        <div className="row wrap">
-          {field('critical_min', 'Critical: at least')}
-          {field('critical_pct', 'Critical: % of open')}
-          {field('high_pct', 'High: % of open')}
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>Open tasks</legend>
-        <div className="row wrap">
-          {field('task_critical_min', 'Critical: at least')}
-          {field('task_critical_pct', 'Critical: % of open')}
-          {field('task_high_pct', 'High: % of open')}
-        </div>
-      </fieldset>
-      {error && <p className="error-text">{error}</p>}
-      <div className="row">
-        <button className="btn primary" disabled={busy || !dirty} onClick={() => run(() => api(`/api/projects/${s.project.id}/importance-limits`, { method: 'PATCH', body: form }))}>
-          Save limits
-        </button>
-        {dirty && (
-          <button className="btn quiet" onClick={() => setForm(s.limits)}>
-            Reset
-          </button>
-        )}
-      </div>
     </div>
   );
 }

@@ -67,7 +67,7 @@ function lease(): boolean {
   });
 }
 
-const TABLE: Record<string, string> = { task: 'tasks', msg: 'task_messages', doc: 'docs', preview: 'previews', report: 'reports', journal: 'journal', knowledge: 'knowledge_notes', dash: 'dashboards', tile: 'tiles', agent: 'agents', ev: 'events', chat: 'events' };
+const TABLE: Record<string, string> = { task: 'tasks', msg: 'task_messages', disc: 'task_discoveries', doc: 'docs', preview: 'previews', report: 'reports', journal: 'journal', knowledge: 'knowledge_notes', term: 'terms', tool: 'project_tools', dash: 'dashboards', tile: 'tiles', agent: 'agents', ev: 'events', chat: 'events' };
 
 /**
  * One step of the build: index the next batch of one source. Returns false when there is nothing left to do (the index

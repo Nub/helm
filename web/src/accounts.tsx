@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
 import type { ProjectState } from './api';
-import { useAction } from './ui';
+import { href, useAction } from './ui';
 import { copy } from './share';
 import { when } from './time';
 import { tokensText } from './usage';
@@ -191,7 +191,7 @@ export function AccountsSetup({ s }: { s: ProjectState }) {
         )}
         {mine.current !== mine.primary && <p className="small">Running on {label({ name: mine.current })} now, while {label({ name: mine.primary })} is limited.</p>}
         {error && <p className="error-text">{error}</p>}
-        <a className="small" href="#/system/accounts">Add or remove accounts in System</a>
+        <a className="small" href={href('system', 'accounts')}>Add or remove accounts on the System page</a>
       </div>
     </>
   );

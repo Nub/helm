@@ -38,7 +38,7 @@ function setup(name: string) {
     const t = tasks.createTask(id, { title, state: 'active', origin: 'director', description: `Do ${title}.`, driver_agent_id: builder.id } as any, USER);
     db.run('UPDATE agents SET task_id = ? WHERE id = ?', t.id, builder.id);
     total += tokens;
-    recordTurnUsage(db.get('SELECT * FROM agents WHERE id = ?', builder.id)!, { m: { inputTokens: total, outputTokens: 0, cacheCreationInputTokens: 0 } }, 'skilled', 'builder');
+    recordTurnUsage(db.get('SELECT * FROM agents WHERE id = ?', builder.id)!, { m: { inputTokens: total, outputTokens: 0, cacheCreationInputTokens: 0 } }, 'skilled', 'builder', { work: { input: tokens, output: 0 } });
     db.advanceClock(min * MIN);
     tasks.setTaskState(tasks.getTask(t.id)!, 'done', USER);
     return t;

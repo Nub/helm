@@ -1,5 +1,6 @@
 import { useLive } from './api';
 import { href } from './ui';
+import { Fold } from './fold';
 import { dateTime } from './time';
 import { compactNumber, planLines } from './usage.ts';
 import type { PlanWindow } from './usage.ts';
@@ -28,9 +29,8 @@ export function ContextSummaries() {
   const list = useLive<{ summaries?: Summary[] }>('/api/plan', (m) => m.type === 'projects').data?.summaries ?? [];
   if (!list.length) return null;
   return (
-    <>
-      <h2>Context summaries</h2>
-      <ul className="card context-summaries small">
+      <Fold kind="telemetry:summaries" title="Context summaries" openByDefault={false} note={`${list.length} recent`}>
+      <ul className="context-summaries small">
         {list.map((s) => (
           <li key={s.id}>
             <a className="one-line" href={href('p', s.project_id, 'agents', s.agent_id)}>
@@ -47,7 +47,7 @@ export function ContextSummaries() {
           </li>
         ))}
       </ul>
-    </>
+    </Fold>
   );
 }
 
@@ -63,9 +63,8 @@ export function FindingCode({ src = '/api/plan' }: { src?: string } = {}) {
   const list = useLive<{ finding?: FindingStat[] }>(src, (m) => m.type === 'projects').data?.finding ?? [];
   if (!list.length) return null;
   return (
-    <>
-      <h2>Time finding code</h2>
-      <ul className="card finding-code small">
+      <Fold kind="telemetry:findcode" title="Time finding code" openByDefault={false} note={`${list.length} project${list.length === 1 ? "" : "s"}`}>
+      <ul className="finding-code small">
         {list.map((f) => {
           const now = f.thisWeek.timeShare;
           const before = f.lastWeek.timeShare;
@@ -85,11 +84,11 @@ export function FindingCode({ src = '/api/plan' }: { src?: string } = {}) {
         })}
       </ul>
       <p className="muted small">Last 7 days: time spent searching and reading code not then changed; tokens are those results over all tokens used (at least).</p>
-    </>
+    </Fold>
   );
 }
 
-const TIER_ORDER: [string, string][] = [['light', 'Light'], ['routine', 'Routine'], ['skilled', 'Skilled'], ['deep', 'Deep']];
+const TIER_ORDER: [string, string][] = [['light', 'Light'], ['routine', 'Routine'], ['skilled', 'Skilled'], ['deep', 'Deep'], ['gpt', 'GPT']];
 
 /** Tokens used per work tier (server/tiers.ts, usage.ts), one muted line: "By tier: Light 12k · Skilled 2.1M". */
 export function TierUsageLine({ src = '/api/plan' }: { src?: string } = {}) {
@@ -97,8 +96,10 @@ export function TierUsageLine({ src = '/api/plan' }: { src?: string } = {}) {
   const parts = TIER_ORDER.filter(([id]) => by[id]).map(([id, n]) => `${n} ${compactNumber(by[id])}`);
   if (!parts.length) return null;
   return (
-    <p className="muted small plan-line">
-      <span className="one-line">By tier: {parts.join(' · ')}</span>
-    </p>
+    <Fold kind="telemetry:tiers" title="Tokens by tier" openByDefault={false} note={parts[0]}>
+      <p className="muted small plan-line">
+        <span className="one-line">{parts.join(' · ')}</span>
+      </p>
+    </Fold>
   );
 }

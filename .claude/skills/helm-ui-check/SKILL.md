@@ -40,6 +40,7 @@ node "$S/scratch.mjs" start --copy-db /path/to/helm.db  # a consistent copy of a
   commands queued while the runner is down); everything else stays in the default one-process mode.
   `restart --part web|runner` restarts one half while the other keeps running; `stop --part web|runner` stops one
   half (start it again with `restart`). The runner logs to `runner.log` next to `server.log`.
+- `--gate NAME` runs it behind a sign-in gate (`HELM_TRUST_PROXY_SIGNIN`): no passphrase, pages show the gate login page; setup calls send `X-Helm-Signed-In`. Not with `--lan`.
 - `--fresh` wipes this instance's data first. `--env K=V` adds a variable (e.g. `HELM_DEBUG=1`).
 - Starting a running instance is a no-op that prints it again.
 
@@ -71,6 +72,21 @@ node "$S/shoot.mjs" --routes '#/,#/p/{project},#/p/{project}/spec' --devices pho
 - For a before/after: take the "before" from the base commit in another worktree with `--name before`, the "after"
   from yours, same routes and devices, then post_preview kind "compare".
 
+## Idle cost: frames and paints while nobody touches the page
+
+```bash
+node "$S/idle.mjs" --routes '#/,#/p/{project}/work' --devices desktop,phone --secs 30 --settle 32000 --out before.json
+```
+
+- Loads each route, waits `--settle` ms, then traces the whole browser for `--secs` with nothing touched. One JSON line
+  per page: `framesPerSec` (compositor frames drawn), `paintsPerSec` (main-thread paint phases), ms per second of
+  `paintMs`, `rasterMs`, `compositeMs`, `gpuMs` (viz drawing; software here, as Chromium runs `--disable-gpu`),
+  `styleMs`, `layoutMs`, and `animations`: the CSS animations still running, which is what keeps a page drawing.
+- An idle page should draw 0 frames. The working pulses stop after 30 s without input (`web/src/motion.ts`,
+  `html.still`), so `--settle 32000` measures the idle state and `--settle 2000` the active one.
+- `--css '...'` injects a style sheet first, to try a fix without a rebuild (`*{animation:none!important}`).
+- Pages need something live to show: start with `--claude fake` and send `HANG` so a builder stays working.
+
 ## 3. Phone interaction: taps, swipes, the keyboard
 
 For anything beyond a still picture, write a short script against `browser.mjs`:
@@ -97,15 +113,19 @@ node "$HUC_DIR/phone.mjs"
 ```
 
 Page methods: `go(route)`, `waitFor(selector)`, `shot(path, {full})`, `tap(sel)`, `click(sel)`, `type(text)`,
-`press('Enter')`, `swipe(x, y0, y1)`, `keyboard(sel, height)`, `hideKeyboard()`, `audit()`, `eval(fn, ...args)`,
-`front()` (bring the tab forward: the others get visibilitychange to hidden), `back()` (the Back button; a page in the
+`press('Enter')`, `swipe(x, y0, y1)`, `keyboard(sel, height)`, `pan(px)`, `kbReport()`, `rotate()`, `hideKeyboard()`, `audit()`, `eval(fn, ...args)`,
+`throttle(rate)` (CPU slowdown, 4 = a mid phone), `timed(input, settled)` (ms from the first touch to the first changed frame or pressed look, and to `settled()` true: tap-to-feedback timing), `front()` (bring the tab forward: the others get visibilitychange to hidden), `back()` (the Back button; a page in the
 back/forward cache returns with pageshow persisted), `send(cdpMethod, params)` for anything else, and `errors`.
 `go()` also takes an absolute `http:`, `data:` or `about:` URL (a stand-in for another site or a sign-in gate). `b.page()` options: `device`, `theme`, `standalone`, `timezone` (an IANA zone the page runs in; `shoot.mjs --tz America/Los_Angeles`)
 (home-screen mode, default on for phones), `keyboard` (the simulated keyboard, default on for phones).
 
 `keyboard()` reports `fieldVisible`, the send button's position and whether it is visible, `fieldFontPx`, and what
-covers the field. The simulated keyboard shrinks `visualViewport` and leaves the layout viewport alone, as iOS does,
-and scrolls the focused field above it.
+covers the field, within the visible band `[offsetTop, offsetTop + height]`. The simulated keyboard shrinks
+`visualViewport` and leaves the layout viewport alone, as iOS does, and brings the focused field above it: it scrolls
+the page, and where the page cannot scroll (a sheet open, body locked) it pans the visual viewport (`offsetTop`), as iOS
+does. `pan(px)` sets that pan by hand (the "page offset shift" case), `kbReport()` reports without moving anything,
+`rotate()` turns the device (the keyboard takes its landscape height, `kbLand`). A `shot()` while the keyboard is up
+draws it, and hatches what a pan put above the screen: Chromium does not move the picture for a fake pan.
 
 **What this is not.** It is Chromium (Blink) with an iPhone's size, user agent, safe areas and touch: it catches
 layout, overflow, tap-target, keyboard-band and touch-handler problems. It is not WebKit: Safari-only rendering,
@@ -139,9 +159,14 @@ curl -s -H "cookie: $C" -H 'content-type: application/json' -d '{"text":"DEMO: s
 - `DEMO ...`: the director creates an active task and logs a decision; its builder works a
   five-step worklist with Read/Edit/Bash calls in its transcript (about 3.5 s per call), posts a preview and completes.
 - `PLAN ...`: the director creates a planning task and asks the user a question (shows on Needs you).
+- `LONG ...`: the director posts a 2,600-character thread post and gives a reply as long (no brevity note or refusal follows;
+  the log's `long-post` line shows the post's tool result).
 - `FAIL ...`: the director creates a task whose builder stops with an error after one step: a
   usage limit as Claude Code reports it (`FAIL`), or its process exits with code 1 (`FAIL crash`). For agents that stop
   with an error (Needs you, the Agents badge).
+- `HANG ...`: the director starts a task whose builder does one step, then stays mid-turn and silent until it is
+  interrupted (a hung agent, server/watchdog.ts). Poke it (`POST /api/tasks/<id>/poke`): its next turn reports and
+  completes the task.
 - `ASK-PERMISSION ...`: the director asks to run `rm -rf build` (a permission prompt, flagged dangerous so it goes to
   the user), waits for the answer and replies "Permission answer: allow" or "deny".
 - An interjection on the task is relayed to its builder, which handles it first; a paused task makes it stop.
@@ -163,12 +188,42 @@ curl -s -H "cookie: $C" -H 'content-type: application/json' -d '{"text":"DEMO: s
   machine with light work filling the wait, then two heavy jobs at once on two hosts. Add the second host first:
   `POST /api/hosts {"name":"buildbox","ssh_target":"build@192.0.2.10","projectId":"<id>"}`. The log's `bash-start`,
   `bash-end` and `waits-complete` lines time it; the task card lists each running command with its host.
+- `HOSTJOB`: two scheduled tasks needing this machine's heavy slot (`HELM_RESOURCE=heavy`): the first renders for two
+  minutes printing `HELM-PROGRESS` (`FAKE_JOB_MS` changes it); the second's command is parked, Helm runs it itself when the
+  slot frees and wakes its builder with the result. The log's `hostjob-parked` and `hostjob-woken` lines show it.
+- `BASELINE`: the director declares a perf baseline (set_baseline, `demo-perf`) and schedules one task; its builder
+  calls get_baseline, Helm measures it once in a clean workspace on this machine and wakes it, and its second ask returns
+  the stored result with nothing run. The log's `baseline-first` and `baseline-second` lines show it; Setup lists it.
+- `RULES`: the director declares a command rule and a finish rule (set_rule) and schedules one task; its builder's
+  `npm test` is refused by the command rule, and its complete_task by the finish rule until it posts a chart. The log's
+  `rules-command`, `rules-finish` and `rules-complete` lines show it; Setup › Rules lists both with their counts.
+- `IDLE-BUILDER`: the director starts one task; its builder sets a three-item worklist, does one and ends its turn with
+  nothing pending. Within about a minute Helm wakes it (server/watchdog.ts builderNudge) naming its next item, with no
+  director turn; it finishes. The log's `idle-stop`, `idle-woken` and `idle-complete` lines time it.
 - `QUEUE5`: five small scheduled tasks; Helm starts a builder for each, "Builders at once" at a time.
+- `RESTART`: two scheduled tasks: a render holding this machine's heavy slot, and a builder whose suite Helm parks behind it and whose
+  context then crosses the builder window (Setup's "Builder's context", 300k). Helm asks it for a note, closes the session and
+  starts a fresh one given its brief, the note and its worklist; when the slot frees, Helm runs the parked suite and wakes
+  the fresh session, which finishes. The log's `restart-asked`, `restart-fresh`, `restart-worktree` and `hostjob-woken` lines show it.
+- `FRESH`: one scheduled task whose builder reads a large file: Helm's PostToolUse hook adds the `<helm-meter>` line to that
+  result, the builder calls fresh_context with its note, and its fresh session (brief, note, worklist) finishes the task.
+  The log's `fresh-meter`, `fresh-chosen`, `fresh-session` and `fresh-complete` lines show it.
 - `CONTEXT`: the director's context fills to 85%; Helm's save note gets a knowledge note and a journal entry, then
   the context is summarised (PreCompact hook, `compact_boundary`) and Helm's two-line note follows. The log's
   `context-save` and `context-after` lines show it; the Helm page lists the summary.
 - Anything else: the director answers "Noted.". `--env FAKE_SPEED=0.2` makes it five times faster.
 - Its log is `$HUC_DIR/fake/log.txt`. To script other behaviour, copy it and pass `--claude /path/to/your-copy.mjs`.
+
+## 5. The Codex stand-in (GPT builders)
+
+`start --codex fake` signs a scratch Codex in with a stand-in ChatGPT plan and points Helm at `fake-codex.mjs`, which
+plays `codex app-server` (server/gptbuildersession.ts) and calls Helm's tools over MCP for real. Without `--codex` the
+scratch server has no Codex: nothing about GPT appears.
+
+- Make builders run on GPT: `PATCH /api/projects/<id>/settings {"builder_model":"gpt"}` (or pick GPT on a task's tier
+  sheet), then send the director `DEMO`. The builder's brief turn sets a worklist, runs `git status --short` through
+  the project's permission rules, posts a markdown preview, notes a discovery and finishes with complete_task.
+- A message with `LIMIT` to a GPT builder ends its turn with GPT's usage limit. Its log is `$HUC_DIR/fake/codex-log.txt`.
 
 ## When you are done
 

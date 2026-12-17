@@ -2,6 +2,7 @@ import { all, get, now, run, tx } from './db.ts';
 import type { Row } from './db.ts';
 import { getAgent, getChecklist, touchProject } from './store.ts';
 import { createRequest } from './requests.ts';
+import { moveRequest } from './reqstate.ts';
 import { closeAgent, rootAgent, sendToAgent } from './agents.ts';
 import { clockText } from './clock.ts';
 import { limitPeers, parseResetText, resumeAfter, usagePlain } from './errorview.ts';
@@ -159,7 +160,7 @@ export function agentErrored(agentId: string, f: Failure, deliver = true): strin
     const p = JSON.parse(latest.payload);
     const payload = { ...p, error_kind: f.kind, plain: f.plain, raw: f.raw, resets_at: f.resetsAt, count: (p.count ?? 1) + 1, last_at: at, doing: doing || p.doing };
     tx(() => {
-      run("UPDATE inbox SET status = 'open', answer = '', answered_at = NULL, title = ?, body = ?, payload = ? WHERE id = ?", titleOf(agent, f), f.plain, JSON.stringify(payload), latest.id);
+      moveRequest(latest.id, 'open', { title: titleOf(agent, f), body: f.plain, payload });
       if (latest.task_id) run('UPDATE tasks SET updated_at = ? WHERE id = ?', at, latest.task_id);
     });
     touchProject(agent.project_id);
@@ -192,7 +193,7 @@ export function agentRunning(agentId: string, why = 'Withdrawn: the agent ran ag
   run('UPDATE agents SET resume_at = NULL WHERE id = ? AND resume_at IS NOT NULL', agentId);
   const r = openEntry(agentId);
   if (!r) return;
-  run("UPDATE inbox SET status = 'dismissed', answer = ?, answered_at = ? WHERE id = ?", why, now(), r.id);
+  moveRequest(r.id, 'dismissed', { answer: why });
   touchProject(r.project_id);
 }
 
@@ -227,7 +228,7 @@ export async function answerAgentError(item: Row, input: { choice?: string; text
   const answer = input.dismiss ? 'Dismissed' : [input.choice === WAIT ? `${WAIT}: resumes ${clockText(at)}` : input.choice, note].filter(Boolean).join(' — ');
   tx(() => {
     for (const r of items) {
-      run("UPDATE inbox SET status = ?, answer = ?, answered_at = ? WHERE id = ? AND status = 'open'", input.dismiss ? 'dismissed' : 'answered', answer, now(), r.id);
+      moveRequest(r.id, input.dismiss ? 'dismissed' : 'answered', { answer }, { from: ['open'] });
       if (r.task_id) run('UPDATE tasks SET updated_at = ? WHERE id = ?', now(), r.task_id);
       if (at && r.agent_id) run("UPDATE agents SET resume_at = ? WHERE id = ? AND status != 'closed'", at, r.agent_id);
     }
@@ -267,7 +268,7 @@ export function cancelResume(agentId: string): string | null {
   tx(() => {
     run('UPDATE agents SET resume_at = NULL WHERE id = ?', agentId);
     const latest = get("SELECT * FROM inbox WHERE agent_id = ? AND kind = 'agent_error' ORDER BY created_at DESC LIMIT 1", agentId);
-    if (latest && latest.status !== 'open' && agent.status === 'error') run("UPDATE inbox SET status = 'open', answer = '', answered_at = NULL WHERE id = ?", latest.id);
+    if (latest && latest.status !== 'open' && agent.status === 'error') moveRequest(latest.id, 'open');
   });
   touchProject(agent.project_id);
   return null;

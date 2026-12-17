@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { bus } from './bus.ts';
 import { get, run } from './db.ts';
 import { getSettings, notePresence, saveSettings, testPayload } from './notify.ts';
-import { listSubscriptions, saveSubscription, sendPush, subscriptionView, validEndpoint, vapidPublicKey } from './push.ts';
+import { listSubscriptions, notePushAck, saveSubscription, sendPush, subscriptionView, validEndpoint, vapidPublicKey } from './push.ts';
 import type { SubscriptionInput } from './push.ts';
 
 // Phone notifications: this device's subscription, the device list, settings and the page's presence reports.
@@ -25,16 +26,28 @@ export function registerNotifyApi(app: FastifyInstance) {
 
   // Save this device's subscription. `refresh`: only bring an existing row up to date (the page does this on
   // every load), so a device removed from the list is not added back behind the user's back. `replaces`: the old
-  // endpoint, from the service worker's pushsubscriptionchange.
+  // endpoint, from the service worker's pushsubscriptionchange. `device`: the row this device stored, so a new
+  // subscription (re-subscribed, or replaced while the worker could not report it) moves that row instead of
+  // leaving it on an endpoint the phone no longer has, which Apple still answers 201 for.
   app.post('/api/push/subscriptions', async (req, reply) => {
-    const b = (req.body ?? {}) as { subscription?: unknown; origin?: string; refresh?: boolean; replaces?: string };
+    const b = (req.body ?? {}) as { subscription?: unknown; origin?: string; refresh?: boolean; replaces?: string; device?: string };
     const sub = parseSub(b.subscription);
     if (!sub) return bad(reply, 'Not a valid push subscription');
-    const known = get('SELECT id FROM push_subscriptions WHERE endpoint = ? OR endpoint = ?', sub.endpoint, b.replaces ?? '');
+    const device = typeof b.device === 'string' ? b.device : '';
+    const known = get('SELECT id FROM push_subscriptions WHERE endpoint = ? OR endpoint = ? OR id = ?', sub.endpoint, b.replaces ?? '', device);
     if (b.refresh && !known) return { id: null };
     const origin = typeof b.origin === 'string' && /^https?:\/\/[^/]+$/.test(b.origin) ? b.origin : '';
-    const row = saveSubscription(sub, origin, String(req.headers['user-agent'] ?? '').slice(0, 400), b.replaces);
+    const row = saveSubscription(sub, origin, String(req.headers['user-agent'] ?? '').slice(0, 400), b.replaces, device || undefined);
     return { id: row.id, device: subscriptionView(row) };
+  });
+
+  // The service worker's delivery receipt for one push (web/public/sw.js): received, shown, or failed with the error.
+  app.post('/api/push/ack', async (req, reply) => {
+    const b = (req.body ?? {}) as { pid?: unknown; stage?: unknown; error?: unknown };
+    if (typeof b.pid !== 'string' || typeof b.stage !== 'string' || b.pid.length > 80) return bad(reply, 'Bad receipt');
+    const ok = notePushAck(b.pid, b.stage, typeof b.error === 'string' ? b.error : '');
+    if (ok) bus.publish({ type: 'push' });
+    return { ok };
   });
 
   app.patch('/api/push/subscriptions/:id', async (req, reply) => {

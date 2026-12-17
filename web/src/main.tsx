@@ -1,16 +1,18 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, closeStream, setUnauthorizedHandler, useLive } from './api';
+import { api, closeStream, forgetLive, setUnauthorizedHandler, useLive, useStaleSince } from './api';
+import { flushCache, markSignedIn, warmCache, wasSignedIn } from './cache';
+import { when } from './time';
 import type { Meta, ProjectSummary } from './api';
 import { HandoffPrompt, HandoffSheet } from './handoff';
 import { SystemPage } from './system';
-import { InstallEntry } from './install';
 import { GlobalHome } from './overview';
-import { NotificationsCard, startPush, useAppBadge, usePresence } from './notify';
+import { startPush, useAppBadge, usePresence } from './notify';
 import { reportZone } from './timezone';
 import type { ZoneState } from './timezone';
 import type { NeedsAcross } from './needs';
 import { AutonomyPicker, PreviewHost } from './more';
+import { TermCardHost } from './glossary';
 import { ErrorBadge, ProjectPage } from './project';
 import type { ProjectNav } from './project';
 import { openProjectSearch } from './search';
@@ -20,43 +22,77 @@ import { ProjectReorder } from './projectorder';
 import './styles.css';
 import { AnnotatorHost } from './annotate';
 import { ViewerHost } from './viewer';
-import { HelmPage, RunnerBanner, UpdateBanner, SideHelmLink, useVersion } from './update';
+import { RunnerBanner, UpdateBanner, SideHelmLink, updateAvailable, useVersion } from './update';
 import { SwitcherButton, SwitcherHost, lastProject, rememberProject } from './switcher';
 import { DiskBanner, useDiskStatus } from './disk';
 import type { VersionState } from './update';
 import { useRefRefresh } from './refcache';
 import { useKeyboardInset } from './keyboard';
+import { startMotionIdle } from './motion';
 import { Empty, Icon, Tag, go, href, useAction, useRoute, useTick } from './ui';
 import { MODE_LABEL, ModeChip, ModeSheetHost, holdsWork } from './projectmode';
 import type { Mode } from './projectmode';
 
+// The device's copy of the pages (cache.ts): opened at once, written before the page is hidden or closed.
+warmCache();
+addEventListener('pagehide', () => void flushCache());
+document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && void flushCache());
+
 function App() {
-  const [authed, setAuthed] = useState<boolean | null>(null);
+  // Signed in last time: the shell shows the pages this device has cached while the session check runs.
+  const [authed, setAuthed] = useState<boolean | null>(() => (wasSignedIn() ? true : null));
   const [access, setAccess] = useState<string | null>(null);
+  const [gate, setGate] = useState<string | null>(null);
   useEffect(() => {
     setUnauthorizedHandler(() => {
       closeStream();
+      void forgetLive();
       setAuthed(false);
     });
-    api<{ authed: boolean; via?: string | null; signedInBy?: string | null; timeZone?: ZoneState }>('/api/session')
+    api<{ authed: boolean; via?: string | null; signedInBy?: string | null; gate?: string | null; timeZone?: ZoneState }>('/api/session')
       .then((d) => {
+        setGate(d.gate ?? null);
         setAuthed(d.authed);
+        // Signed out (or never in): nothing this device kept may show.
+        if (d.authed) markSignedIn();
+        else {
+          closeStream();
+          void forgetLive();
+        }
         if (d.authed) reportZone(d.timeZone);
         setAccess(d.via === 'lan' ? 'Local network, no sign-in' : d.via === 'sso' ? `Signed in through ${d.signedInBy || 'the sign-in gate'}` : null);
       })
-      .catch(() => setAuthed(false));
+      // Offline: a device that was signed in keeps showing what it cached (marked "as of"); others see the sign-in.
+      .catch(() => setAuthed((a) => a ?? false));
   }, []);
   if (authed === null) return <div className="loading">Loading…</div>;
+  if (!authed && gate) return <GateLogin gate={gate} />;
   if (!authed)
     return (
       <Login
         onDone={() => {
+          markSignedIn();
           setAuthed(true);
           api<{ timeZone?: ZoneState }>('/api/session').then((d) => reportZone(d.timeZone), () => {});
         }}
       />
     );
   return <Shell access={access} />;
+}
+
+/** With a sign-in gate in front there is no passphrase: the way in is the gate, which the site's address goes through. */
+function GateLogin({ gate }: { gate: string }) {
+  const site = `${location.protocol}//${location.host}/`;
+  return (
+    <div className="login">
+      <img src="/icon.svg" alt="" width={56} height={56} />
+      <h1>Helm</h1>
+      <p className="muted">Sign in through {gate} to use Helm.</p>
+      <a className="btn primary" href={site}>
+        Open {location.host}
+      </a>
+    </div>
+  );
 }
 
 function Login({ onDone }: { onDone: () => void }) {
@@ -102,11 +138,12 @@ function Shell({ access }: { access: string | null }) {
   // The global Inbox became Needs you, and Needs you the top of the global Home; old links land on its requests.
   useEffect(() => {
     if (route[0] === 'inbox' || route[0] === 'needs') location.replace(href('home', 'needs'));
-    // Hosts, Telemetry and Disk became sections of System.
-    else if (route[0] === 'hosts' || route[0] === 'telemetry') location.replace(href('system', route[0]));
-    // The Toolbox became System › Tools.
+    // Telemetry and Disk became sections of System; Hosts and the Toolbox (Tools) sections of the Helm page.
+    else if (route[0] === 'telemetry') location.replace(href('system', route[0]));
+    else if (route[0] === 'hosts') location.replace(href('system', 'hosts'));
     else if (route[0] === 'toolbox') location.replace(href('system', 'tools'));
-    else if (route[0] === 'helm' && route[1] === 'disk') location.replace(href('system', 'disk'));
+    // The Helm page is the first half of System.
+    else if (route[0] === 'helm') location.replace(href('system', ...(route[1] ? [route[1]] : [])));
   }, [route[0], route[1]]);
   const current = route[0] === 'p' ? list.find((p) => p.id === route[1]) : undefined;
   // The project Helm opens on next time (Landing).
@@ -129,22 +166,10 @@ function Shell({ access }: { access: string | null }) {
   else if (route[0] === 'home') page = <GlobalHome section={route[1]} />;
   else if (route[0] === 'needs' || route[0] === 'inbox') page = null;
   else if (route[0] === 'new') page = <NewProject />;
-  else if (route[0] === 'system') page = <SystemPage section={route[1]} project={route[2]} />;
+  else if (route[0] === 'system') page = <SystemPage v={version} access={access} section={route[1]} project={route[2]} />;
   else if (route[0] === 'hosts' || route[0] === 'telemetry') page = null;
   else if (route[0] === 'toolbox') page = null;
-  else if (route[0] === 'helm')
-    page =
-      route[1] === 'disk' ? null : (
-        <>
-          <HelmPage v={version} />
-          {/* This device's notifications and install, once on the All projects page. */}
-          <section className="helm-device">
-            <NotificationsCard />
-            <InstallEntry place="home" />
-            {access && <p className="muted small">{access}</p>}
-          </section>
-        </>
-      );
+  else if (route[0] === 'helm') page = null;
   else page = <Landing projects={list} loaded={!!projects.data} />;
 
   return (
@@ -152,6 +177,7 @@ function Shell({ access }: { access: string | null }) {
       <AnnotatorHost />
       <ViewerHost />
       <PreviewHost />
+      <TermCardHost />
       <aside className="sidebar">
         <a className="brand" href={href()}>
           <img src="/icon.svg" alt="" width={26} height={26} /> Helm
@@ -159,10 +185,7 @@ function Shell({ access }: { access: string | null }) {
         <a className={`side-link ${route[0] === 'home' ? 'on' : ''}`} href={href('home')}>
           <Icon name="home" /> Home {openCount > 0 && <b className="badge">{openCount}</b>}
         </a>
-        <a className={`side-link ${route[0] === 'system' ? 'on' : ''}`} href={href('system')}>
-          <Icon name="hosts" /> System
-        </a>
-        <div className="side-label">Projects</div>
+                <div className="side-label">Projects</div>
         <ProjectReorder
           items={list.filter((p) => !p.archived)}
           gap={2}
@@ -186,7 +209,10 @@ function Shell({ access }: { access: string | null }) {
         <button className="side-link side-handoff" onClick={() => setHandoff(true)}>
           <Icon name="external" /> Bring in an existing session
         </button>
-        <SideHelmLink v={version} on={route[0] === 'helm'} />
+        {/* The open project's session line and Step away (project.tsx SideSession). */}
+        <div id="side-session" className="side-session" />
+        <SideHelmLink v={version} on={route[0] === 'system'} />
+        
       </aside>
 
       <header className="topbar">
@@ -208,6 +234,7 @@ function Shell({ access }: { access: string | null }) {
           <>
             {route[0] !== 'system' && <a className="icon-btn" href={href('system')} aria-label="System">
               <Icon name="hosts" size={20} />
+              {(version.info?.busy || updateAvailable(version.info)) && <span className="badge dot-badge" aria-label="Update available" />}
               <span className="bar-cap" aria-hidden="true">System</span>
             </a>}
           </>
@@ -238,10 +265,22 @@ function Shell({ access }: { access: string | null }) {
         <UpdateBanner v={version} />
         <DiskBanner s={disk.data} />
         {!version.restarting && <RunnerBanner />}
+        <StaleLine />
         {page}
       </main>
       {handoff && <HandoffSheet onClose={() => setHandoff(false)} />}
       <SwitcherHost projects={list} current={current?.id} onHandoff={() => setHandoff(true)} />
+    </div>
+  );
+}
+
+/** Cached content the server could not confirm (offline, an error) says how old it is. */
+function StaleLine() {
+  const since = useStaleSince();
+  if (since === null) return null;
+  return (
+    <div className="stale-line muted small" role="status">
+      {navigator.onLine === false ? 'Offline · ' : ''}as of {when(since)}
     </div>
   );
 }
@@ -416,6 +455,11 @@ function HandoffDetails() {
     </details>
   );
 }
+
+// iOS Safari applies :active (the pressed look, styles.css) only once the page listens for touches.
+document.addEventListener('touchstart', () => {}, { passive: true });
+
+startMotionIdle();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

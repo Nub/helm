@@ -111,34 +111,15 @@ export function useInstall(): { mode: 'ios' | 'prompt' | null; install: () => vo
   return { mode: null, install: () => {} };
 }
 
-const DISMISSED = 'helm-install-dismissed';
-
-/**
- * The entry. On the project list it is a small card the user can dismiss for good (remembered on this
- * device); in Setup it is a plain row that stays, so a dismissed card can be found again.
- */
-export function InstallEntry({ place }: { place: 'home' | 'setup' }) {
+/** The Helm page's This device: a row offering to add Helm to the Home Screen, where it can be. */
+export function InstallEntry() {
   const { mode, install } = useInstall();
   const [guide, setGuide] = useState(false);
-  const [dismissed, setDismissed] = useState(() => {
-    try {
-      return localStorage.getItem(DISMISSED) === '1';
-    } catch {
-      return false;
-    }
-  });
-  if (!mode || (place === 'home' && dismissed)) return null;
+  if (!mode) return null;
   const open = () => (mode === 'ios' ? setGuide(true) : install());
-  const dismiss = () => {
-    try {
-      localStorage.setItem(DISMISSED, '1');
-    } catch {}
-    setDismissed(true);
-  };
   return (
     <>
-      {place === 'setup' && <h2>This device</h2>}
-      <div className={`card install-entry install-${place}`}>
+      <div className="card install-entry">
         <HomeScreenGlyph />
         <span className="install-text">
           <strong>Add Helm to your Home Screen</strong>
@@ -147,11 +128,6 @@ export function InstallEntry({ place }: { place: 'home' | 'setup' }) {
         <button className="btn small" onClick={open}>
           {mode === 'ios' ? 'Show me how' : 'Install'}
         </button>
-        {place === 'home' && (
-          <button className="icon-btn install-dismiss" onClick={dismiss} aria-label="Hide this for good" title="Hide this">
-            <Icon name="close" size={16} />
-          </button>
-        )}
       </div>
       {guide && <InstallGuide onClose={() => setGuide(false)} />}
     </>

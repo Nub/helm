@@ -1,7 +1,7 @@
 import { all, get, now, run, tx } from './db.ts';
 import type { Row } from './db.ts';
 import { touchProject } from './store.ts';
-import { needsAnswered } from './requests.ts';
+import { dropHeld, editRequest, moveRequest } from './reqstate.ts';
 
 /**
  * Requests about Spec edit cards (the director's propose_doc_edit, server/specdiscuss.ts). A question or to-do whose
@@ -78,9 +78,10 @@ export function settleCardRequests(propIds: string[]): string {
       const declined = n('declined');
       const what = ids.length === 1 ? (applied ? 'applied' : 'declined') : [applied && `applied ${applied}`, declined && `declined ${declined}`].filter(Boolean).join(', ');
       tx(() => {
-        if (!applied && !declined) run("UPDATE inbox SET status = 'withdrawn', answer = ?, answered_at = ? WHERE id = ?", 'Its Spec edit cards were closed.', now(), r.id);
-        else run("UPDATE inbox SET status = 'answered', answer = ?, answered_at = ? WHERE id = ?", `${r.kind === 'action' ? 'Done' : 'Decided'} — ${what} of the Spec edit card${ids.length === 1 ? '' : 's'}`, now(), r.id);
-        needsAnswered(r.id);
+        // Not shown yet: nothing is left to ask, so it is dropped as if never filed.
+        if (r.status === 'held') dropHeld(r.id);
+        else if (!applied && !declined) moveRequest(r.id, 'withdrawn', { answer: 'Its Spec edit cards were closed.' });
+        else moveRequest(r.id, 'answered', { answer: `${r.kind === 'action' ? 'Done' : 'Decided'} — ${what} of the Spec edit card${ids.length === 1 ? '' : 's'}` });
         if (r.task_id) run('UPDATE tasks SET updated_at = ? WHERE id = ?', now(), r.task_id);
       });
       touchProject(r.project_id);
@@ -97,7 +98,7 @@ export function carryCards(olderIds: string[], newId: string) {
       const payload = JSON.parse(r.payload || '{}');
       if (payload.spec_cards.includes(newId)) continue;
       payload.spec_cards = [...payload.spec_cards, newId];
-      run('UPDATE inbox SET payload = ? WHERE id = ?', JSON.stringify(payload), r.id);
+      editRequest(r.id, { payload });
     }
   }
 }

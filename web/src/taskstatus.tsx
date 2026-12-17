@@ -1,4 +1,5 @@
 import type { Agent, Task, TaskDetail } from './api';
+import { Discoveries } from './tasknow';
 import { Clamp, Icon, href, openPreview, useTick } from './ui';
 import { Fold, jumpTo } from './fold';
 import { PreviewThumb, hasThumb } from './preview';
@@ -25,15 +26,16 @@ export function TaskStatus({ t, data, pid }: { t: Task; data: TaskDetail; pid: s
   const ended = ENDED.includes(t.state);
   const crew = ended ? [] : data.agents.filter((a) => a.status !== 'closed' && a.status !== 'done' && (a.on_task || a.role_id === 'subagent' || a.checklist?.length || a.status_line));
   const commands = ended ? [] : (data.commands ?? []);
-  // Seconds tick while something runs, so its time moves; else once a minute.
-  useTick(crew.some((a) => a.current_tool) || commands.length ? 1000 : 60_000);
+  // Durations show whole minutes: tick every 15 s while something runs, so its time moves; else once a minute.
+  useTick(crew.some((a) => a.current_tool) || commands.length ? 15_000 : 60_000);
   const st = data.status;
   const shot = !ended && hasThumb(t.thumb);
   const work = workMs(t);
   const med = st?.median;
   const showTime = !ended && work != null && !!med?.work_ms;
   const doneWhen = st?.done_when ?? [];
-  if (ended || (!crew.length && !commands.length && !doneWhen.length && !shot && !st?.tile && !showTime)) return null;
+  const found = data.discoveries ?? [];
+  if (!found.length && (ended || (!crew.length && !commands.length && !doneWhen.length && !shot && !st?.tile && !showTime))) return null;
   return (
     <Fold kind="task-status" title="Status" className="tstat">
       {crew.map((a) => (
@@ -69,6 +71,7 @@ export function TaskStatus({ t, data, pid }: { t: Task; data: TaskDetail; pid: s
         </div>
       )}
       {showTime && <TimeBar work={work!} median={med!.work_ms!} tokens={t.tokens ?? null} medianTokens={med!.tokens} basis={med!.basis} />}
+      <Discoveries items={found} pid={pid} />
     </Fold>
   );
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Scratch Helm servers for checking a change: never the live data, never the live service's environment.
 //
-//   node scratch.mjs start  [--name N] [--repo DIR] [--port P] [--lan] [--claude none|fake|PATH]
+//   node scratch.mjs start  [--name N] [--repo DIR] [--port P] [--lan] [--claude none|fake|PATH] [--codex none|fake|PATH]
 //                           [--seed empty|demo] [--copy-db FILE] [--fresh] [--build]
 //                           [--split]  (runner and web service as two processes, server/runner.ts)
+//                           [--gate NAME]  (behind a sign-in gate: HELM_TRUST_PROXY_SIGNIN, no passphrase; not with --lan)
 //   node scratch.mjs stop   [--name N] [--part web|runner]   (idempotent; kills only the processes it started)
 //   node scratch.mjs restart --part web|runner [--name N]    (a split instance: restart one half, keep the other)
 //   node scratch.mjs status [--name N]      (prints the instance as JSON; exit 1 if not running)
@@ -28,10 +29,12 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!a.startsWith('--')) { out._.push(a); continue; }
-    const [k, v] = a.slice(2).split('=', 2);
-    if (v !== undefined) out[k] = v;
-    else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) out[k] = argv[++i];
-    else out[k] = true;
+    const eq = a.indexOf('=');
+    const k = eq < 0 ? a.slice(2) : a.slice(2, eq);
+    let v = eq < 0 ? undefined : a.slice(eq + 1);
+    if (v === undefined) v = i + 1 < argv.length && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+    // --env may be given more than once: every value is kept.
+    out[k] = k === 'env' && out[k] !== undefined ? [].concat(out[k], v) : v;
   }
   return out;
 }
@@ -191,12 +194,22 @@ async function start(o) {
   }
 
   const lan = Boolean(o.lan);
+  // A gate trusts X-Helm-Signed-In from loopback: only on a server bound to 127.0.0.1, which only this machine reaches.
+  if (o.gate && lan) throw new Error("--gate cannot be combined with --lan");
   const host = lan ? '0.0.0.0' : '127.0.0.1';
   let port = o.port ? Number(o.port) : await freePort(host);
   if (o.port && !(await portFree(port, host))) throw new Error(`Port ${port} is in use. Omit --port to pick a free one.`);
 
   const claudeOpt = String(o['claude'] ?? 'none');
   const claude = claudeOpt === 'none' ? '/bin/false' : claudeOpt === 'fake' ? join(HERE, 'fake-claude.mjs') : resolve(claudeOpt);
+  // --codex fake: the scripted app-server (fake-codex.mjs), signed in with a stand-in ChatGPT plan so GPT builders run.
+  const codexOpt = String(o['codex'] ?? 'none');
+  const codex = codexOpt === 'none' ? '/nonexistent/codex' : codexOpt === 'fake' ? join(HERE, 'fake-codex.mjs') : resolve(codexOpt);
+  if (codexOpt !== 'none') {
+    mkdirSync(join(data, 'codex'), { recursive: true });
+    const claims = Buffer.from(JSON.stringify({ email: 'scratch@example.com', 'https://api.openai.com/auth': { chatgpt_plan_type: 'plus' } })).toString('base64url');
+    writeFileSync(join(data, 'codex', 'auth.json'), JSON.stringify({ OPENAI_API_KEY: null, tokens: { id_token: `x.${claims}.y` } }));
+  }
   const token = prev?.token ?? `huc-${Math.random().toString(36).slice(2, 10)}`;
 
   // Built from nothing: no variable of the live service (HELM_*, live update, LAN, proxy sign-in) leaks in.
@@ -212,9 +225,15 @@ async function start(o) {
     HELM_TOKEN: token,
     HELM_CLAUDE_PATH: claude,
     HELM_CLAUDE_HOME: join(dir, 'claude-home'),
+    // GPT through Codex (server/codex.ts): none (not installed: nothing GPT appears), or a stand-in signed in.
+    HELM_CODEX_PATH: codex,
     HELM_FAKE_DIR: join(dir, 'fake'),
   };
+  if (o.gate) env.HELM_TRUST_PROXY_SIGNIN = o.gate === true ? '1' : String(o.gate);
   if (process.env.TZ) env.TZ = process.env.TZ;
+  // Whose it is (server/reaper.ts) and which prompt-trial arm started it (server/checks/prompttrial/stop.ts): both are
+  // stopped with their owner.
+  for (const k of ['OWNER_HELM_AGENT', 'PROMPTTRIAL_ARM']) if (process.env[k]) env[k] = process.env[k];
   for (const extra of [].concat(o.env ?? [])) {
     const [k, ...v] = String(extra).split('=');
     if (/^(HELM_DATA|HELM_LIVE_UPDATE_|HELM_LAN_NO_LOGIN|HELM_TRUST_PROXY_SIGNIN)/.test(k)) throw new Error(`--env ${k} is not allowed on a scratch server`);
@@ -235,10 +254,12 @@ async function start(o) {
     await stop({ name, quiet: true });
     throw new Error(`Server did not become healthy in 30 s. Last log lines:\n${tail(logFile, 20)}${split ? `\nrunner:\n${tail(join(dir, 'runner.log'), 20)}` : ''}`);
   }
-  inst.cookie = await login(url, token);
+  // Behind a gate there is no passphrase: set up as the gate would let us in (from loopback), and pages show its login.
+  inst.cookie = o.gate ? null : await login(url, token);
   writeFileSync(join(dir, 'instance.json'), JSON.stringify(inst, null, 2));
 
-  const headers = { cookie: inst.cookie, 'content-type': 'application/json' };
+  const auth = o.gate ? { 'x-helm-signed-in': '1', origin: url.replace(/\/$/, '') } : { cookie: inst.cookie };
+  const headers = { ...auth, 'content-type': 'application/json' };
   const existing = (await (await fetch(`${url}api/projects`, { headers })).json()).projects ?? [];
   if (existing.length) inst.project = existing[0].id;
   else if (o.seed === 'demo') {

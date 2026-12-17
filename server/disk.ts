@@ -35,8 +35,9 @@ export type DiskLevel = 'ok' | 'warning' | 'critical';
 const RANK: Record<DiskLevel, number> = { ok: 0, warning: 1, critical: 2 };
 const worst = (a: DiskLevel, b: DiskLevel): DiskLevel => (RANK[a] >= RANK[b] ? a : b);
 
-export type DiskSettings = { warnPercent: number; warnGB: number; criticalPercent: number; criticalGB: number };
-export const DEFAULT_DISK_SETTINGS: DiskSettings = { warnPercent: 15, warnGB: 40, criticalPercent: 5, criticalGB: 10 };
+export type DiskSettings = { warnPercent: number; warnGB: number; criticalPercent: number; criticalGB: number; compileCacheGB: number };
+/** compileCacheGB: the one cap on the shared compile caches of all projects on this machine (compilecache.ts). */
+export const DEFAULT_DISK_SETTINGS: DiskSettings = { warnPercent: 15, warnGB: 40, criticalPercent: 5, criticalGB: 10, compileCacheGB: 40 };
 
 db.exec(`CREATE TABLE IF NOT EXISTS disk_state (
   key TEXT PRIMARY KEY,
@@ -65,11 +66,12 @@ export function saveDiskSettings(input: unknown): string | null {
   const s = input as Partial<DiskSettings>;
   if (!s || typeof s !== 'object') return 'Settings must be an object';
   const out = getDiskSettings();
-  for (const k of ['warnPercent', 'warnGB', 'criticalPercent', 'criticalGB'] as const) {
+  for (const k of ['warnPercent', 'warnGB', 'criticalPercent', 'criticalGB', 'compileCacheGB'] as const) {
     if (s[k] === undefined) continue;
     const v = Number(s[k]);
     if (!Number.isFinite(v) || v < 0) return `${k} must be a number of 0 or more`;
     if (k.endsWith('Percent') && v > 90) return 'A percentage above 90 would warn all the time';
+    if (k === 'compileCacheGB' && v < 1) return 'The compile cache cap must be at least 1 GB';
     out[k] = Math.round(v * 10) / 10;
   }
   if (out.criticalPercent > out.warnPercent || out.criticalGB > out.warnGB) return 'The critical level must be below the warning level';
@@ -178,6 +180,8 @@ export type DiskStatus = {
   settings: DiskSettings;
   /** Whether new agents and live-update builds are refused now. */
   blocked: boolean;
+  /** The janitor's last sweep (server/janitor.ts). */
+  sweep: { at: number; freed: number; worktrees: number; build: number; tmp: number; pressure: boolean } | null;
 };
 
 export function diskLevel(): DiskLevel {
@@ -186,7 +190,7 @@ export function diskLevel(): DiskLevel {
 
 export function diskStatus(): DiskStatus {
   const level = diskLevel();
-  return { level, full: recentFull(), sampledAt: current.at, filesystems: current.filesystems, settings: getDiskSettings(), blocked: level === 'critical' };
+  return { level, full: recentFull(), sampledAt: current.at, filesystems: current.filesystems, settings: getDiskSettings(), blocked: level === 'critical', sweep: readState('sweep', null) };
 }
 
 /** The part of the status /api/health carries: it needs no sign-in, so only the level and whether a write failed. */
@@ -220,6 +224,9 @@ function worstLine(own?: string): string {
 /** Why something that needs space is refused now, or null when it is not. `own`: the asking project's name (agents see no other project's). */
 export function refusal(what: string, own?: string): string | null {
   if (diskLevel() !== 'critical') return null;
+  try {
+    lowDiskHook?.(); // idle projects' compile caches are trimmed before new work is refused
+  } catch {}
   return (
     `Not started: the disk is nearly full (${worstLine(own)}), so Helm does not start ${what} until space is freed. ` +
     'Stop builds, remove build output, merged worktrees and scratch folders (list_disk and clean_artifacts show and remove what agents registered), then try again. This lifts by itself once space returns.'
@@ -369,6 +376,23 @@ export async function onLevel(level: DiskLevel) {
   await step('save the episode', () => writeState('episode', ep));
 }
 
+/** The smallest fraction of free space over the watched filesystems (1 when nothing is sampled). */
+export function freeFraction(fs: Filesystem[] = current.filesystems): number {
+  return fs.reduce((m, f) => (f.size > 0 ? Math.min(m, f.free / f.size) : m), 1);
+}
+
+/** Told after every sample with the free fraction now and before it (the janitor sweeps when it drops low). */
+/** Told when free space is at warning or worse, at each sample and before a refusal (compilecache.ts trims idle projects' caches). */
+let lowDiskHook: (() => void) | null = null;
+export function onLowDisk(fn: (() => void) | null) {
+  lowDiskHook = fn;
+}
+
+let freeSpaceHook: ((fraction: number, before: number) => void) | null = null;
+export function onFreeSpace(fn: ((fraction: number, before: number) => void) | null) {
+  freeSpaceHook = fn;
+}
+
 // ---------- the timer ----------
 
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -376,8 +400,17 @@ let timer: ReturnType<typeof setInterval> | null = null;
 export async function tick() {
   try {
     const before = diskLevel();
+    const fractionBefore = freeFraction();
     current = { at: Date.now(), filesystems: sample() };
+    try {
+      freeSpaceHook?.(freeFraction(), fractionBefore);
+    } catch {}
     const level = diskLevel();
+    if (level !== 'ok') {
+      try {
+        lowDiskHook?.();
+      } catch {}
+    }
     if (level !== before || current.filesystems.some((f) => f.level !== 'ok')) bus.publish({ type: 'disk' });
     await onLevel(level);
   } catch (err) {

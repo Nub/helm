@@ -6,9 +6,9 @@ import { commandGroup } from './commandgroups.ts';
  * Whether an agent between model turns still has work in hand, and what it waits on. An agent that ended its turn
  * (status idle) counts as busy, and shows Working with this reason as its status line, while any of these hold:
  * - a background command it started is still running (commands.ts running_commands);
- * - it holds a claim on a host (a job running there);
+ * - it holds a claim on a host (a job running there), or waits in a host resource's queue (hosts.ts);
  * - a subagent of its own is still running (subagents.ts);
- * - it waits on a review or question it asked its manager (consults);
+ * - it waits on a question it asked its manager (consults);
  * - it drives an Active task (a builder or driver between turns).
  * Waiting on the user stays its own state (status waiting), and done, closed and error rows are left as they are.
  * One place decides it: agent views (store.ts agentView) and the agent limit (subagents.ts workingAgents) use it.
@@ -46,11 +46,22 @@ export function workInHand(a: Row): string | null {
   }
   const claim = get('SELECT c.activity, h.name FROM host_claims c LEFT JOIN hosts h ON h.id = c.host_id WHERE c.agent_id = ? ORDER BY c.updated_at DESC LIMIT 1', a.id);
   if (claim) return `Waiting on ${String(claim.activity || 'a job').replace(/\s+/g, ' ').slice(0, 80)}${claim.name ? ` on ${claim.name}` : ''}`;
+  // Queued for a host resource (hosts.ts): Helm grants it and wakes the agent, so it is not idle.
+  let q: Row | undefined;
+  try {
+    q = get('SELECT q.host_id, q.resource, q.seq, h.name FROM resource_queue q JOIN hosts h ON h.id = q.host_id WHERE q.agent_id = ? ORDER BY q.seq LIMIT 1', a.id);
+  } catch {
+    q = undefined;
+  }
+  if (q) {
+    const place = Number(get('SELECT COUNT(*) AS n FROM resource_queue WHERE host_id = ? AND resource = ? AND seq <= ?', q.host_id, q.resource, q.seq)?.n ?? 1);
+    return `Waiting for ${q.name} ${q.resource === 'heavy' ? 'heavy-job slot' : q.resource === 'gpu' ? 'GPU' : q.resource} (${place}${['th', 'st', 'nd', 'rd'][place % 100 >= 11 && place % 100 <= 13 ? 0 : place % 10] ?? 'th'})`;
+  }
   const subs = all("SELECT name FROM agents WHERE parent_id = ? AND role_id = 'subagent' AND status = 'working' ORDER BY created_at", a.id);
   if (subs.length === 1) return `Waiting on subagent: ${subName(subs[0].name)}`;
   if (subs.length) return `Waiting on ${subs.length} subagents`;
   const consult = get("SELECT kind FROM consults WHERE asker_id = ? AND status = 'open' ORDER BY created_at LIMIT 1", a.id);
-  if (consult) return consult.kind === 'review' ? 'Waiting on a review' : 'Waiting on an answer from its manager';
+  if (consult) return 'Waiting on an answer from its manager';
   return null;
 }
 

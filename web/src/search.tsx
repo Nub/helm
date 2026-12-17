@@ -16,14 +16,14 @@ import { dateOnly } from './time';
  * nothing typed it shows what the user opened from here lately, then what changed lately.
  */
 
-export type SearchKind = 'task' | 'discussion' | 'doc' | 'chat' | 'preview' | 'report' | 'agent' | 'journal' | 'knowledge' | 'dashboard' | 'history';
+export type SearchKind = 'task' | 'discussion' | 'doc' | 'chat' | 'preview' | 'report' | 'agent' | 'journal' | 'knowledge' | 'term' | 'tool' | 'dashboard' | 'history';
 /** title_hl and line: a ranked search marks what matched with U+E000 … U+E001 (server/searchapi.ts). */
 export type SearchItem = { kind: SearchKind; id: string; project_id: string; project?: string; title: string; title_hl?: string; state: string; ts: number; line: string };
 type Group = { kind: SearchKind; total: number; capped: boolean; items: SearchItem[] };
 type View = { terms: string[]; ms: number; groups: Group[] };
 
-const GROUP_LABEL: Record<SearchKind, string> = { task: 'Tasks', discussion: 'Discussions', doc: 'Spec entries', chat: 'Chat', preview: 'Previews', report: 'Reports', agent: 'Agents', journal: 'Journal', knowledge: 'Knowledge', dashboard: 'Dashboards', history: 'Agent history' };
-const KIND_ICON: Record<SearchKind, string> = { task: 'tasks', discussion: 'discuss', doc: 'spec', chat: 'discuss', preview: 'previews', report: 'reports', agent: 'agents', journal: 'history', knowledge: 'knowledge', dashboard: 'dashboards', history: 'agents' };
+const GROUP_LABEL: Record<SearchKind, string> = { task: 'Tasks', discussion: 'Discussions', doc: 'Spec entries', chat: 'Chat', preview: 'Previews', report: 'Reports', agent: 'Agents', journal: 'Journal', knowledge: 'Knowledge', term: 'Glossary', tool: 'Tools', dashboard: 'Dashboards', history: 'Agent history' };
+const KIND_ICON: Record<SearchKind, string> = { task: 'tasks', discussion: 'discuss', doc: 'spec', chat: 'discuss', preview: 'previews', report: 'reports', agent: 'agents', journal: 'history', knowledge: 'knowledge', term: 'knowledge', tool: 'terminal', dashboard: 'dashboards', history: 'agents' };
 
 /** Where an item lives: its page, for a journal entry Home's Journal scrolled to it, for a chat message the chat at it. */
 export function itemHref(i: { kind: SearchKind; id: string; project_id: string }): string {
@@ -33,7 +33,7 @@ export function itemHref(i: { kind: SearchKind; id: string; project_id: string }
   // A knowledge note opens Setup's Knowledge section, where every note is shown.
   if (i.kind === 'knowledge') return href('p', i.project_id, 'setup', 'knowledge');
   // A preview: the viewer, over its task (more.tsx PreviewHost).
-  const page = { task: 'tasks', discussion: 'discussions', doc: 'spec', chat: 'chat', preview: 'previews', report: 'reports', agent: 'agents', dashboard: 'dashboards' }[i.kind];
+  const page = { task: 'tasks', discussion: 'discussions', doc: 'spec', chat: 'chat', preview: 'previews', report: 'reports', agent: 'agents', term: 'glossary', tool: 'tools', dashboard: 'dashboards' }[i.kind];
   return href('p', i.project_id, page, i.id);
 }
 

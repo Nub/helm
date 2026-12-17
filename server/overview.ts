@@ -1,7 +1,8 @@
 import { all, get, now } from './db.ts';
 import { digest, digestSince } from './digest.ts';
 import { withBusy } from './busy.ts';
-import { unreadThreads } from './crossproject.ts';
+import { crossLines } from './crossproject.ts';
+import type { CrossLine } from './crossproject.ts';
 
 /**
  * The global Home (web/src/overview.tsx, GET /api/overview): one card per project, most recent activity first, with
@@ -21,8 +22,8 @@ export type OverviewProject = {
   failed: { id: string; title: string; href_kind: 'task' | 'agent' | 'release' }[];
   stuck: OverviewTask[];
   preview: OverviewPreview | null;
-  /** Threads with another project's director holding a reply the user has not opened (crossproject.ts). */
-  xthreads: { id: string; title: string; peer: string }[];
+  /** Cross-project threads with recent activity or an unread reply: Home's quiet lines (crossproject.ts). */
+  xthreads: CrossLine[];
 };
 export type OverviewPreview = { id: string; kind: string; title: string; file: string | null; content: string | null };
 export type Overview = {
@@ -81,7 +82,7 @@ export function projectOverview(p: { id: string; name: string; mode?: string | n
     failed,
     stuck,
     preview: pictureView(preview),
-    xthreads: unreadThreads(p.id),
+    xthreads: crossLines(p.id),
   };
 }
 

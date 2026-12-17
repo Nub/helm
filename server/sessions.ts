@@ -7,7 +7,7 @@ import { taskTimes } from './worktime.ts';
 import { checkStalls } from './taskwatch.ts';
 import { releaseQuiet, releaseStale } from './requests.ts';
 import { clockText, spanText, zoneAbbr } from './clock.ts';
-import { autoSchedules, checkAtRest, holdsNewWork, isStopped, modeOf, presenceAttr } from './projectmode.ts';
+import { autoSchedules, checkAtRest, holdsNewWork, isStopped, presenceAttr } from './projectmode.ts';
 import { runnerOnly } from './role.ts';
 
 /**
@@ -16,7 +16,7 @@ import { runnerOnly } from './role.ts';
  * at the first activity when none is open and ends after the idle period without any (ended_at is then the last
  * activity, not when the timer noticed), or at once when the owner says they are stepping away. The stretch between
  * two sessions is an away period: derived, never stored, except for its summary, which lives on the session that
- * ended it. While the owner is away the director carries on alone with agreed work (structure.ts, tools.ts).
+ * ended it. Helm writes each period's record itself, waking nobody; the director may add to it. While the owner is away the director carries on alone with agreed work (structure.ts, tools.ts).
  *
  * Everything that happens belongs to the session or away period its timestamp falls in: attribution is time-range
  * queries over the tables that already exist (periodDetail).
@@ -27,8 +27,6 @@ export const DEFAULT_IDLE_MINUTES = 30;
 export const AWAY_TASK_LIMIT = Number(process.env.HELM_AWAY_TASK_LIMIT ?? 3) || 3;
 /** How often an idle director is nudged about a stalled queue while the owner is away. HELM_AWAY_NUDGE_MINUTES. */
 export const AWAY_NUDGE_MS = (Number(process.env.HELM_AWAY_NUDGE_MINUTES ?? 20) || 20) * 60_000;
-/** Nudges in a row with no task changing state in between before Helm stops nudging (until something moves). */
-const MAX_IDLE_NUDGES = 3;
 
 /** The idle period that ends a session, in ms. HELM_SESSION_IDLE_SECONDS overrides every project (for tests). */
 export function idleMs(project: Row): number {
@@ -132,7 +130,6 @@ export function recordOwnerActivity(projectId: string, at = now()) {
   const prev = lastClosed(projectId);
   const id = newId('ses');
   run('INSERT INTO sessions (id, project_id, started_at, last_activity_at, actions) VALUES (?,?,?,?,1)', id, projectId, at, at);
-  run('UPDATE projects SET away_nudges = 0, away_nudged_at = NULL WHERE id = ?', projectId);
   touchProject(projectId);
   if (prev) onReturn(projectId, id, prev.ended_at, at);
 }
@@ -154,52 +151,21 @@ export function stepAway(projectId: string): boolean {
 export function endSession(s: Row, reason: 'idle' | 'stepped_away', endedAt: number) {
   // Only once: the runner's session timer and the web service's API can both find the same session to end.
   if (!Number(run('UPDATE sessions SET ended_at = ?, ended_reason = ? WHERE id = ? AND ended_at IS NULL', endedAt, reason, s.id).changes)) return;
-  run('UPDATE projects SET away_nudges = 0, away_nudged_at = ? WHERE id = ?', endedAt, s.project_id);
-  const detail = periodDetail(s.project_id, s.started_at, sessionTo(endedAt));
-  const trivial = s.actions <= 1;
-  // A plain line now, so the list never shows an empty session; the director's summary replaces it.
-  run("UPDATE sessions SET summary = ?, summary_by = 'auto', summary_at = ? WHERE id = ?", autoSessionLine(detail), now(), s.id);
+  // Helm's own record of the session, written here: nobody is woken for it (the director may add to it with
+  // summarize_session in its next turn). The next message's presence tag tells the director the user is away, and
+  // maybeNudge wakes it later only if queued work stalls.
+  const rec = sessionRecord(periodDetail(s.project_id, s.started_at, sessionTo(endedAt)));
+  run('UPDATE sessions SET summary = ?, summary_by = ?, summary_at = ? WHERE id = ?', rec.text, rec.by, now(), s.id);
   touchProject(s.project_id);
-  const work = queuedWork(s.project_id);
-  const how = reason === 'stepped_away' ? `The user said they are stepping away (${clockText(endedAt)})` : `The user has been inactive since ${clockText(endedAt)}, so their session (from ${clockText(s.started_at)}) has ended`;
-  const mode = modeOf(s.project_id);
-  const carry = holdsNewWork(s.project_id)
-    ? `The project is ${mode === 'stopped' ? 'stopped: nothing runs until the user resumes it' : mode === 'at_rest' ? 'at rest: nothing new starts' : 'finishing up: finish what is Active, start nothing new'}.`
-    : mode === 'queue_only'
-    ? work.total ? `You are working alone now. ${work.text} The project is in Queue only: take scheduled tasks in order and schedule nothing yourself.` : 'The project is in Queue only and nothing is scheduled: stay idle.'
-    : work.total
-    ? `You are working alone now: follow the rules for working while the user is away. ${work.text} Keep the agreed work moving in queue order.`
-    : 'Nothing agreed is waiting to be done, so unless something already running needs you, there is nothing to start: stay idle.';
-  // A session with one trivial action and nothing queued is not worth a turn: the next message's presence tag says it.
-  if (trivial && !work.total) return;
-  void notify(
-    s.project_id,
-    `${how}. ${trivial ? '' : `Write a short summary of that session with summarize_session (period "session"): what the user asked and decided, what was started and finished, and what is waiting on them; a few sentences they can skim next time. Summarise this session only (${spanText(s.started_at, endedAt)}); what Helm recorded in it:\n${factsText(detail)}\n`}${carry}`,
-  );
 }
 
-/** What a period held, as lines for the director to summarise from (so it summarises that period, not the last thing it remembers). */
-function factsText(d: PeriodDetail): string {
-  const lines = [
-    ...d.owner.slice(0, 15).map((o) => `- ${clockText(o.ts)} the user: ${o.kind === 'thread' || o.kind === 'task' ? `[${o.title}] ` : o.kind === 'answer' ? 'answered ' : ''}${o.text.replace(/\s+/g, ' ').slice(0, 160)}`),
-    d.owner.length > 15 ? `- and ${d.owner.length - 15} more actions by the user` : '',
-    ...d.tasks_created.map((t) => `- task created${t.origin === 'away' ? ' (found while away)' : t.origin === 'report' ? ' from a report' : ''}: "${t.title}" (${t.state} now)`),
-    ...d.tasks_started.map((t) => `- task started: "${t.title}"`),
-    ...d.tasks_finished.map((t) => `- task finished: "${t.title}"`),
-    ...d.requests_open.map((r) => `- still waiting on the user: "${r.title}"`),
-  ].filter(Boolean);
-  return lines.length ? lines.join('\n') : '- nothing recorded beyond the user being active';
-}
-
-/** The owner is back after an away period: ask the director for its summary, unless nothing happened. */
+/**
+ * The owner is back after an away period: Helm stores its own record of it as the away summary and wakes nobody (the
+ * director's next message carries the presence tag; it may add to the record with summarize_session).
+ */
 function onReturn(projectId: string, sessionId: string, from: number, at: number) {
-  const detail = periodDetail(projectId, awayFrom(from), at);
-  run("UPDATE sessions SET away_summary = ?, away_summary_by = 'auto', away_summary_at = ? WHERE id = ?", autoAwayLine(detail), now(), sessionId);
-  if (agentCount(detail) === 0) return;
-  void notify(
-    projectId,
-    `The user is back (session started ${clockText(at)}) after being away since ${clockText(from)} (${durationText(at - from)}). The rules for working with the user present apply again. After you have dealt with anything they sent, write the away-period summary with summarize_session (period "away"): what you finished alone, anything you found and fixed, reports you took on, what needs them. A few sentences they can skim. What Helm recorded while they were away:\n${factsText(detail)}`,
-  );
+  const rec = awayRecord(periodDetail(projectId, awayFrom(from), at));
+  run('UPDATE sessions SET away_summary = ?, away_summary_by = ?, away_summary_at = ? WHERE id = ?', rec.text, rec.by, now(), sessionId);
 }
 
 /** Close sessions whose idle period has passed (also at boot, so a restart neither loses nor stretches one) and nudge stalled queues. */
@@ -254,8 +220,11 @@ function queuedWork(projectId: string): { total: number; text: string } {
 }
 
 /**
- * While the owner is away, a queue with work and nobody working could stall silently: nudge the director, at most every
- * AWAY_NUDGE_MS, and stop after a few nudges that changed nothing until a task moves again. Never during a session.
+ * While the owner is away, a queue with work and nothing running could stall silently: nudge the director, at most
+ * every AWAY_NUDGE_MS after the session ended or the last nudge, and after a nudge only when something changed since
+ * (changedSince). The last nudge is kept across sessions: a user who looks in and leaves again does not make the same
+ * state worth another turn (resetting it per away period is what let the earlier gate leak: 260 nudges a week, most
+ * answered with nothing to do). Never during a session.
  */
 function maybeNudge(project: Row, at: number) {
   if (openSession(project.id)) return;
@@ -265,17 +234,36 @@ function maybeNudge(project: Row, at: number) {
   if (!since || at - since < AWAY_NUDGE_MS) return;
   const root = get("SELECT * FROM agents WHERE project_id = ? AND parent_id IS NULL AND status != 'closed' ORDER BY created_at LIMIT 1", project.id);
   if (!root || root.status === 'working' || root.status === 'waiting') return;
-  if (get("SELECT 1 AS x FROM agents WHERE project_id = ? AND status = 'working' LIMIT 1", project.id)) return;
+  if (somethingRunning(project.id)) return;
   const work = queuedWork(project.id);
   if (!work.total) return;
-  // Something moved since the last nudge: the director is not stuck, start counting again.
-  const moved = project.away_nudged_at && get('SELECT 1 AS x FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE t.project_id = ? AND s.at > ? LIMIT 1', project.id, project.away_nudged_at);
-  const nudges = moved ? 0 : project.away_nudges;
-  if (nudges >= MAX_IDLE_NUDGES) return;
-  run('UPDATE projects SET away_nudged_at = ?, away_nudges = ? WHERE id = ?', at, nudges + 1, project.id);
+  // An unchanged nudge is a wasted turn: the director already declined to act on the same state.
+  if (project.away_nudged_at && !changedSince(project.id, project.away_nudged_at)) return;
+  run('UPDATE projects SET away_nudged_at = ?, away_nudges = away_nudges + 1 WHERE id = ?', at, project.id);
   void notify(
     project.id,
     `The user is still away and nothing is running. ${work.text} Take the next one in queue order${autoSchedules(project.id) ? ' (schedule a waiting task yourself if the scheduled queue is empty)' : ''}, or, if each is blocked on the user, make sure that is asked on the task and stay idle.`,
+  );
+}
+
+/** An agent working or waiting on the user, or a shell command or Helm job still running (commands.ts). */
+function somethingRunning(projectId: string): boolean {
+  if (get("SELECT 1 AS x FROM agents WHERE project_id = ? AND status IN ('working', 'waiting') LIMIT 1", projectId)) return true;
+  if (!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'running_commands'")) return false;
+  return !!get('SELECT 1 AS x FROM running_commands WHERE project_id = ? AND ended_at IS NULL AND started_at > ? LIMIT 1', projectId, now() - 2 * 3600_000);
+}
+
+/**
+ * Whether anything that could change what the director should do happened after `since`: a task finished, was dropped
+ * or became ready (scheduled, or waiting: Autopilot schedules those), a task was created, a request to the user was
+ * opened (blocked) or answered. A task going active or paused, or a permission decided, is not: those follow the
+ * director's own moves.
+ */
+function changedSince(projectId: string, since: number): boolean {
+  return !!(
+    get("SELECT 1 AS x FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE t.project_id = ? AND s.at > ? AND s.state IN ('done', 'dropped', 'scheduled', 'waiting') LIMIT 1", projectId, since) ||
+    get("SELECT 1 AS x FROM tasks WHERE project_id = ? AND kind = 'task' AND created_at > ? LIMIT 1", projectId, since) ||
+    get("SELECT 1 AS x FROM inbox WHERE project_id = ? AND kind != 'permission' AND (answered_at > ? OR (status = 'open' AND created_at > ?)) LIMIT 1", projectId, since, since)
   );
 }
 
@@ -419,6 +407,44 @@ export function autoAwayLine(d: PeriodDetail): string {
   return bits.length ? `${bits.join(', ')}.` : 'Some housekeeping; nothing started or finished.';
 }
 
+/**
+ * Helm's own record of a period, stored as its summary (summary_by "helm"): one line per kind of thing, tasks as
+ * references. With nothing to list it is the plain automatic line (summary_by "auto").
+ */
+function recordLines(d: PeriodDetail): string[] {
+  const refs = (rows: Row[], max = 8) => rows.slice(0, max).map((t) => `[[${t.id}]]`).join(', ') + (rows.length > max ? ` and ${rows.length - max} more` : '');
+  const found = d.tasks_created.filter((t) => t.origin === 'away');
+  const reports = d.tasks_created.filter((t) => t.origin === 'report');
+  const finished = new Set(d.tasks_finished.map((t) => t.id));
+  const stillGoing = d.tasks_started.filter((t) => !finished.has(t.id));
+  // One per task: a task with two open requests waits on the user once.
+  const waits = [...new Map(d.requests_open.map((r) => [r.task_id ?? r.id, r])).values()];
+  const wait = (r: Row) => (r.task_id ? `[[${r.task_id}]]` : `"${clip(r.title, 80)}"`);
+  return [
+    d.tasks_finished.length && `- Finished: ${refs(d.tasks_finished)}`,
+    stillGoing.length && `- Started: ${refs(stillGoing)}`,
+    found.length && `- Found and taken on: ${refs(found)}`,
+    reports.length && `- Reports taken on: ${refs(reports)}`,
+    d.discussions_settled.length && `- Discussions closed: ${refs(d.discussions_settled)}`,
+    waits.length && `- Waiting on you: ${waits.slice(0, 8).map(wait).join(', ')}${waits.length > 8 ? ` and ${waits.length - 8} more` : ''}`,
+  ].filter((x): x is string => !!x);
+}
+
+/** Helm's record of an away period: what was finished, started and found, and what waits on the user. */
+export function awayRecord(d: PeriodDetail): { text: string; by: 'helm' | 'auto' } {
+  const lines = recordLines(d);
+  return lines.length ? { text: lines.join('\n'), by: 'helm' } : { text: autoAwayLine(d), by: 'auto' };
+}
+
+/** Helm's record of a session: what the user did, then the same lines as an away period's. */
+export function sessionRecord(d: PeriodDetail): { text: string; by: 'helm' | 'auto' } {
+  const lines = recordLines(d);
+  return lines.length ? { text: [`- ${autoSessionLine(d)}`, ...lines].join('\n'), by: 'helm' } : { text: autoSessionLine(d), by: 'auto' };
+}
+
+/** Helm's record with the director's addition under it. */
+const withNote = (record: string, note: string) => `${record}\n\n${note}`;
+
 // ---------- listing ----------
 
 export type Period = {
@@ -495,12 +521,16 @@ export function boundaries(projectId: string, from: number, to: number): { kind:
 
 // ---------- summaries ----------
 
-/** The director's summary of the last ended session, or of the away period that ended at the open (or last) session. */
+/**
+ * The director's addition to Helm's record of the last ended session, or of the away period that ended at the open (or
+ * last) session. The record is rebuilt and the note put under it, so a second call replaces the first note.
+ */
 export function writeSummary(projectId: string, period: 'session' | 'away', summary: string, id?: string): string {
   if (period === 'session') {
     const s = id ? get('SELECT * FROM sessions WHERE id = ? AND project_id = ?', id, projectId) : lastClosed(projectId);
     if (!s) return 'There is no ended session to summarise.';
-    run("UPDATE sessions SET summary = ?, summary_by = 'director', summary_at = ? WHERE id = ?", summary, now(), s.id);
+    const rec = sessionRecord(periodDetail(projectId, s.started_at, sessionTo(s.ended_at)));
+    run("UPDATE sessions SET summary = ?, summary_by = 'director', summary_at = ? WHERE id = ?", withNote(rec.text, summary), now(), s.id);
     touchProject(projectId);
     return `Saved the summary of the session ${spanText(s.started_at, s.ended_at ?? now())}.`;
   }
@@ -511,7 +541,8 @@ export function writeSummary(projectId: string, period: 'session' | 'away', summ
   const target = id?.startsWith('away_') && s ? get('SELECT * FROM sessions WHERE project_id = ? AND started_at >= ? AND id != ? ORDER BY started_at LIMIT 1', projectId, s.ended_at ?? Infinity, s.id) : s;
   const prev = target && get('SELECT ended_at FROM sessions WHERE project_id = ? AND ended_at IS NOT NULL AND ended_at <= ? ORDER BY ended_at DESC LIMIT 1', projectId, target.started_at);
   if (!target || !prev) return 'There is no ended away period to summarise: the user has not come back since they left. Write it when you are told they are back.';
-  run("UPDATE sessions SET away_summary = ?, away_summary_by = 'director', away_summary_at = ? WHERE id = ?", summary, now(), target.id);
+  const rec = awayRecord(periodDetail(projectId, awayFrom(prev.ended_at), target.started_at));
+  run("UPDATE sessions SET away_summary = ?, away_summary_by = 'director', away_summary_at = ? WHERE id = ?", withNote(rec.text, summary), now(), target.id);
   touchProject(projectId);
   return `Saved the summary of the away period ${spanText(prev.ended_at, target.started_at)}.`;
 }

@@ -1,14 +1,18 @@
 import { spawn } from 'node:child_process';
-import { createWriteStream, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { createWriteStream, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { ARTIFACT_DIR } from './config.ts';
-import { all, db, get, newId, now, run } from './db.ts';
+import { addColumn, all, db, get, newId, now, run } from './db.ts';
 import type { Row } from './db.ts';
 import { touchProject } from './store.ts';
 import { getSetting } from './settings.ts';
 import { sendToAgent } from './agents.ts';
 import { clockText } from './clock.ts';
+import { stripSshNoise } from './hoststats.ts';
+import { capGb, cacheOn, isRust, portFor, SOCKET } from './compilecache.ts';
+import { endKeys, noteThroughput } from './hostdata.ts';
+import { fetchOutputs, pruneBundles, sendCode } from './hostdataxfer.ts';
 
 /**
  * Work on a host runs in its own clean workspace (no containers, nothing installed on the host):
@@ -35,7 +39,9 @@ import { clockText } from './clock.ts';
  * flags, no /run/current-system on macOS); windows gets PowerShell scripts with the same guarantees, sent encoded so
  * cmd.exe or PowerShell as the login shell never parses them.
  *
- * The transport (ssh, or bash for this machine) is one function, replaceable in checks (setTransport).
+ * The transport (ssh, or bash for this machine) is one function, replaceable in checks (setTransport). Data goes over
+ * HTTP where the host can reach Helm (hostdataxfer.ts: code as an incremental git bundle, outputs uploaded in
+ * parallel); the SSH tar here is the fallback, sent at low priority (IPQoS cs1).
  */
 
 db.exec(`CREATE TABLE IF NOT EXISTS host_workspaces (
@@ -62,23 +68,28 @@ CREATE TABLE IF NOT EXISTS slot_waits (
   at INTEGER NOT NULL,
   PRIMARY KEY (host_id, project_id, agent_id)
 );`);
-const addCol = (table: string, c: string, decl: string) => {
-  if ((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((x) => x.name === c)) return;
-  try {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} ${decl}`);
-  } catch (err) {
-    // The runner and the web service may both start at once: the other one adding it first is fine.
-    if (!/duplicate column/.test(String((err as Error).message))) throw err;
-  }
-};
 for (const [c, decl] of [
   ['work_root', "TEXT NOT NULL DEFAULT '~/.helm-work'"], ['work_env', "TEXT NOT NULL DEFAULT ''"], ['work_setup', "TEXT NOT NULL DEFAULT ''"], ['work_caches', "TEXT NOT NULL DEFAULT ''"],
   // linux, macos or windows: which scripts the host gets.
   ['platform', "TEXT NOT NULL DEFAULT 'linux'"],
   // Build folders a slot keeps between jobs, one per line: `target`, or `CARGO_TARGET_DIR=target` to point a variable at it.
   ['work_keep', "TEXT NOT NULL DEFAULT ''"],
-] as const) addCol('hosts', c, decl);
-addCol('host_workspaces', 'slot', 'INTEGER NOT NULL DEFAULT 0');
+] as const) addColumn('hosts', c, decl);
+addColumn('host_workspaces', 'slot', 'INTEGER NOT NULL DEFAULT 0');
+// How a job's data moved (hostdataxfer.ts): 'http', or 'ssh' with why (transfer_note); time and bytes each way.
+for (const [c, decl] of [
+  ['transfer', "TEXT NOT NULL DEFAULT ''"], ['transfer_note', "TEXT NOT NULL DEFAULT ''"],
+  ['send_ms', 'INTEGER'], ['send_bytes', 'INTEGER'], ['fetch_ms', 'INTEGER'], ['fetch_bytes', 'INTEGER'],
+] as const) addColumn('host_workspaces', c, decl);
+// A project's shared compile cache on a host (compilecache.ts): its folder and size when last measured, for the Disk page.
+db.exec(`CREATE TABLE IF NOT EXISTS compile_caches (
+  host_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  bytes INTEGER,
+  measured_at INTEGER NOT NULL,
+  PRIMARY KEY (host_id, project_id)
+);`);
 
 const HOUR = 3600_000;
 export const KEEP_FAILED_MS = 24 * HOUR;
@@ -145,53 +156,113 @@ export const keepLineOk = (line: string) => keepFolders(line).length === 1;
 
 // ---------- the transport ----------
 
-export type Transport = (host: Row, script: string, stdin?: NodeJS.ReadableStream | null, stdoutTo?: NodeJS.WritableStream | null) => Promise<{ code: number; out: string; err: string }>;
+/** What a transport call may take at most; past it the call fails and what it ran is stopped on the host too. */
+export type TransportOpts = { timeoutMs?: number; stallMs?: number };
+export type Transport = (host: Row, script: string, stdin?: NodeJS.ReadableStream | null, stdoutTo?: NodeJS.WritableStream | null, opts?: TransportOpts) => Promise<{ code: number; out: string; err: string }>;
+
+/** A script on a host never runs longer than this (a backstop: real work goes through supervised jobs). */
+export const TRANSPORT_MS = 60 * 60_000;
+/** A data transfer with no byte moving either way for this long is stuck. */
+export const STALL_MS = 3 * 60_000;
+/** The remote script's process id, first on stderr, so a call that timed out can be stopped on the host. */
+const PID_LINE = /^HELM-PID (\d+)\r?$/m;
 
 /** PowerShell's -EncodedCommand: UTF-16LE in base64, so no shell on the way parses the script. */
 export const encodePs = (script: string) => Buffer.from(script, 'utf16le').toString('base64');
 const PS = 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand';
 /** Runs the script it is sent on stdin: long scripts go that way, past the command line's length limit. */
 const PS_BOOT = '$s = [Console]::In.ReadToEnd(); & ([scriptblock]::Create($s)); exit $LASTEXITCODE';
+/**
+ * A watchdog beside every Windows script: a hidden PowerShell (Start-Process: shell-executed, so it holds none of the
+ * SSH session's pipes) that waits for the script's process and kills its tree at the deadline, then ends with it. A
+ * killed SSH connection does not stop what it started on Windows; this does, even when Helm can no longer reach it.
+ */
+export const psWatchdog = (ms: number) =>
+  `$HelmP = $PID; $HelmA = @{ FilePath = 'powershell'; ArgumentList = "-NoProfile -NonInteractive -Command try { Wait-Process -Id $HelmP -Timeout ${Math.ceil(ms / 1000)} -ErrorAction Stop } catch { taskkill.exe /T /F /PID $HelmP }" }; if ($env:OS) { $HelmA.WindowStyle = 'Hidden' }; [void](Start-Process @HelmA); [Console]::Error.WriteLine("HELM-PID $HelmP")\n`;
 
 /**
  * How a script reaches the host. bash hosts: `exec bash --noprofile --norc -c '<script>'` (the login shell only sees a
  * quoted string). Windows hosts: `powershell -NoProfile … -EncodedCommand`, the script itself when stdin carries data
- * (kept short), else a small reader of the script sent on stdin.
+ * (kept short), else a small reader of the script sent on stdin; with the watchdog first, set to timeoutMs.
  */
-export function remoteCommand(host: Row, script: string, hasData: boolean): { command: string; stdin: string | null } {
-  if (platformOf(host) === 'windows') return hasData ? { command: `${PS} ${encodePs(script)}`, stdin: null } : { command: `${PS} ${encodePs(PS_BOOT)}`, stdin: script };
-  return { command: `exec bash --noprofile --norc -c ${quote(script)}`, stdin: null };
+export function remoteCommand(host: Row, script: string, hasData: boolean, timeoutMs = TRANSPORT_MS): { command: string; stdin: string | null } {
+  if (platformOf(host) === 'windows') return hasData ? { command: `${PS} ${encodePs(psWatchdog(timeoutMs) + script)}`, stdin: null } : { command: `${PS} ${encodePs(psWatchdog(timeoutMs) + PS_BOOT)}`, stdin: script };
+  return { command: `exec bash --noprofile --norc -c ${quote(`echo "HELM-PID $$" >&2\n${script}`)}`, stdin: null };
+}
+
+/** Stops what a timed-out call left running on the host: the Windows process tree, or the bash process group. */
+export function killRemote(host: Row, pid: number, extra: string[] = []): Promise<void> {
+  const windows = platformOf(host) === 'windows';
+  const command = windows ? `${PS} ${encodePs(`taskkill.exe /T /F /PID ${pid} | Out-Null`)}` : `kill -KILL -- -${pid} 2>/dev/null || kill -KILL ${pid} 2>/dev/null; true`;
+  return new Promise((resolve) => {
+    const c = spawn('ssh', [...extra, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-T', ...(host.port ? ['-p', String(host.port)] : []), '--', host.ssh_target, command], { stdio: 'ignore' });
+    const t = setTimeout(() => c.kill('SIGKILL'), 30_000);
+    c.on('error', () => {});
+    c.on('close', () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
 }
 
 /**
- * ssh to the host (bash for this machine), running `script` as remoteCommand says.
+ * ssh to the host (bash for this machine), running `script` as remoteCommand says. Fails (code 124) at opts.timeoutMs
+ * (TRANSPORT_MS), or when no byte moved in or out for opts.stallMs; then the remote tree is stopped (killRemote; the
+ * Windows watchdog as well) and so is the local one.
  * `extra`: ssh options put before the host (checks pass -F with their own config).
  */
-export const sshTransport = (extra: string[] = []): Transport => (host, script, stdin, stdoutTo) =>
+export const sshTransport = (extra: string[] = []): Transport => (host, script, stdin, stdoutTo, opts = {}) =>
   new Promise((resolve) => {
-    const remote = remoteCommand(host, script, !!stdin);
+    const timeoutMs = opts.timeoutMs ?? TRANSPORT_MS;
+    const remote = remoteCommand(host, script, !!stdin, timeoutMs);
     const input = stdin ?? (remote.stdin != null ? Readable.from([remote.stdin]) : null);
     const args = host.is_local
       ? ['--noprofile', '--norc', '-c', script]
-      : [...extra, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-T', ...(host.port ? ['-p', String(host.port)] : []), '--', host.ssh_target, remote.command];
-    const child = spawn(host.is_local ? 'bash' : 'ssh', args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+      : [...extra, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', ...(stdin || stdoutTo ? ['-o', 'IPQoS=cs1'] : []), '-T', ...(host.port ? ['-p', String(host.port)] : []), '--', host.ssh_target, remote.command];
+    // Its own process group here, so a timeout stops what the local bash started as well.
+    const child = spawn(host.is_local ? 'bash' : 'ssh', args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], detached: !!host.is_local });
     let out = '';
     let err = '';
+    let moved = Date.now();
+    let failed = '';
+    const stop = (why: string) => {
+      if (failed) return;
+      failed = why;
+      try {
+        if (host.is_local && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {}
+      const pid = Number(PID_LINE.exec(err)?.[1]);
+      if (!host.is_local && pid) void killRemote(host, pid, extra);
+    };
+    const deadline = setTimeout(() => stop(`timed out after ${Math.round(timeoutMs / 60_000) || 1} min`), timeoutMs);
+    const stall = opts.stallMs ? setInterval(() => Date.now() - moved > opts.stallMs! && stop(`stalled: nothing moved for ${Math.round(opts.stallMs! / 1000)} s`), Math.min(opts.stallMs, 10_000)) : null;
     if (stdoutTo) child.stdout!.pipe(stdoutTo);
     else child.stdout!.on('data', (d) => (out = (out + d).slice(-20000)));
+    child.stdout!.on('data', () => (moved = Date.now()));
     child.stderr!.on('data', (d) => (err = (err + d).slice(-8000)));
     if (input && child.stdin) {
       child.stdin.on('error', () => {});
+      (input as NodeJS.ReadableStream).on('data', () => (moved = Date.now()));
       input.pipe(child.stdin);
     }
-    child.on('error', (e) => resolve({ code: 127, out, err: String(e) }));
-    child.on('close', (code) => resolve({ code: code ?? 1, out, err }));
+    let done = false;
+    const finish = (r: { code: number; out: string; err: string }) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      if (stall) clearInterval(stall);
+      if (failed) r = { code: 124, out: r.out, err: `The transfer ${failed} and was stopped on the host. ${r.err}`.trim() };
+      resolve(r);
+    };
+    child.on('error', (e) => finish({ code: 127, out, err: String(e) }));
+    child.on('close', (code) => finish({ code: code ?? 1, out: stripSshNoise(out), err: stripSshNoise(err) }));
   });
 export let transport: Transport = sshTransport();
 export function setTransport(t: Transport) {
   transport = t;
 }
-const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+export const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 // ---------- the bash scripts (linux, macos) ----------
 
@@ -208,10 +279,10 @@ const locale = (platform: Platform) => (platform === 'macos' ? 'en_US.UTF-8' : '
  * TMPDIR the workspace's own, PATH the host's additions and the system folders, the declared cache variables and kept
  * folders), under bash with no profile or rc file, after the host's setup line (.helm/setup.sh).
  */
-export function wrapperScript(host: Row, projectSlug: string, keep: Keep[] = []): string {
+export function wrapperScript(host: Row, projectSlug: string, keep: Keep[] = [], compile: CompileCache = null): string {
   const platform = platformOf(host);
   const root = rootOf(host);
-  const path = [...pathAdditions(host.work_env), ...systemPath(platform)];
+  const path = runnerPath(host);
   const caches = cacheVars(host.work_caches).map((v) => `${v}=${dq(`${root}/cache/${projectSlug}/${v.toLowerCase()}`)}`);
   const kept = keep.filter((k) => k.variable).map((k) => `${k.variable}="$WS/src/${k.path}"`);
   return [
@@ -221,14 +292,32 @@ export function wrapperScript(host: Row, projectSlug: string, keep: Keep[] = [])
     "#   ssh <host> <workspace>/.helm/run <<'EOF'   ...   EOF       (or, locally: .helm/run \"<command>\")",
     'WS="$(cd "$(dirname "$0")/.." && pwd)"',
     'if [ "$#" -eq 0 ]; then CMD="$(cat)"; else CMD="$*"; fi',
-    `exec env -i HOME="$WS/home" USER="$(id -un)" LOGNAME="$(id -un)" LANG=${locale(platform)} TERM=dumb TMPDIR="$WS/tmp" PATH=${path.map(dq).join(':').replace(/":"/g, ':')} HELM_WORKSPACE="$WS" HELM_CMD="$CMD" ${[...caches, ...kept].join(' ')} \\`,
+    // The shared compile cache (compilecache.ts): only when sccache is on the runner's PATH.
+    ...(compile
+      ? [
+          'SCC=()',
+          `SC="$(PATH=${path.map(dq).join(':').replace(/":"/g, ':')}; command -v sccache 2>/dev/null)"`,
+          `CR=${dq(compileRoot(root, projectSlug))}`,
+          `if [ -n "$SC" ]; then SCC=(RUSTC_WRAPPER="$SC" SCCACHE_DIR="$CR/sccache" SCCACHE_CACHE_SIZE=${compile.gb}G SCCACHE_SERVER_UDS="$CR/${SOCKET}"); fi`,
+        ]
+      : []),
+    `exec env -i HOME="$WS/home" USER="$(id -un)" LOGNAME="$(id -un)" LANG=${locale(platform)} TERM=dumb TMPDIR="$WS/tmp" PATH=${path.map(dq).join(':').replace(/":"/g, ':')} HELM_WORKSPACE="$WS" HELM_CMD="$CMD" ${[...caches, ...kept].join(' ')}${compile ? ' "${SCC[@]}"' : ''} \\`,
     `  bash --noprofile --norc -c 'cd "$HELM_WORKSPACE/src" || exit 1; . "$HELM_WORKSPACE/.helm/setup.sh"; eval "$HELM_CMD"' </dev/null`,
     '',
   ].join('\n');
 }
 
 /** Checks every folder on the way is a real folder under the real root (not a symlink a job left), making it if missing. */
-const BASH_INROOT = 'inroot() { local d="$1"; if [ -L "$d" ]; then echo "refused: $d is a symlink" >&2; exit 4; fi; mkdir -p "$d"; local r; r="$(cd "$d" && pwd -P)"; case "$r" in "$RR"/*) ;; *) echo "refused: $d is outside the root once links are resolved" >&2; exit 4;; esac; }';
+export const BASH_INROOT = 'inroot() { local d="$1"; if [ -L "$d" ]; then echo "refused: $d is a symlink" >&2; exit 4; fi; mkdir -p "$d"; local r; r="$(cd "$d" && pwd -P)"; case "$r" in "$RR"/*) ;; *) echo "refused: $d is outside the root once links are resolved" >&2; exit 4;; esac; }';
+
+/** The shared compile cache in a workspace's runner: its cap, or null when the project does not use it there. */
+export type CompileCache = { gb: number } | null;
+/** A project's compile cache on a host: sccache's store in sccache/, its server's socket beside it. */
+export const compileRoot = (root: string, projectSlug: string) => `${root}/cache/${projectSlug}/compile`;
+/** Whether and how a project's workspaces use the shared compile cache. */
+export const compileFor = (project: Row): CompileCache => (isRust(project) && cacheOn(project.id) ? { gb: capGb(project.id) } : null);
+/** The runner's PATH: the host's additions, then the system folders. */
+export const runnerPath = (host: Row) => [...pathAdditions(host.work_env), ...systemPath(platformOf(host))];
 
 export type Prep = { root: string; pslug: string; ws: string; slot: boolean; wrapper: string; setup: string; caches: string[] };
 
@@ -343,7 +432,7 @@ export const bashPack = (ws: string, outputs: string[]) => `cd ${shellPath(ws)} 
  * folder's contents without ever following a link: a link is removed as itself). Written for Windows PowerShell 5.1
  * and PowerShell 7 alike (no ?? or ?., no $IsWindows).
  */
-const PS_LIB = String.raw`$ErrorActionPreference = 'Stop'
+export const PS_LIB = String.raw`$ErrorActionPreference = 'Stop'
 function Fail($code, $msg) { [Console]::Error.WriteLine($msg); [Environment]::Exit($code) }
 $RP = [IO.FileAttributes]::ReparsePoint
 function IsLink($p) { try { return (([IO.File]::GetAttributes($p) -band $RP) -ne 0) } catch { return $false } }
@@ -369,11 +458,11 @@ function RemoveTree($d) { foreach ($e in [IO.Directory]::GetFileSystemEntries($d
 `;
 
 /** The root, made if missing, and its full path. */
-const psRoot = (root: string) => `$ROOT = ${psPath(root)}\n[void][IO.Directory]::CreateDirectory($ROOT)\n$RR = [IO.Path]::GetFullPath($ROOT)\n`;
-const relOf = (root: string, path: string) => path.slice(root.length + 1);
+export const psRoot = (root: string) => `$ROOT = ${psPath(root)}\n[void][IO.Directory]::CreateDirectory($ROOT)\n$RR = [IO.Path]::GetFullPath($ROOT)\n`;
+export const relOf = (root: string, path: string) => path.slice(root.length + 1);
 const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
 /** Writes a file from base64 (UTF-8), so its text is never PowerShell syntax here. */
-const psWrite = (target: string, text: string) => `[IO.File]::WriteAllText(${target}, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(text)}')))`;
+export const psWrite = (target: string, text: string) => `[IO.File]::WriteAllText(${target}, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(text)}')))`;
 
 /**
  * The Windows run wrapper (.helm/run.ps1): the command on stdin (or as arguments) is written to .helm/cmd.ps1 after the
@@ -381,7 +470,7 @@ const psWrite = (target: string, text: string) => `[IO.File]::WriteAllText(${tar
  * nothing: the few variables Windows itself needs, HOME, USERPROFILE, APPDATA, LOCALAPPDATA, TEMP and TMP inside the
  * workspace, PATH the host's additions and the system folders, the cache variables and kept folders.
  */
-export function psWrapper(host: Row, projectSlug: string, keep: Keep[] = []): string {
+export function psWrapper(host: Row, projectSlug: string, keep: Keep[] = [], compile: CompileCache = null): string {
   const root = rootOf(host);
   const adds = pathAdditions(host.work_env).map(psPath);
   const caches = cacheVars(host.work_caches).map((v) => `$e['${v}'] = ${psPath(`${root}/cache/${projectSlug}/${v.toLowerCase()}`)}`);
@@ -414,6 +503,14 @@ export function psWrapper(host: Row, projectSlug: string, keep: Keep[] = []): st
     `$e['PATH'] = ((@(${adds.join(', ')}) + $sys) | Where-Object { $_ }) -join [IO.Path]::PathSeparator`,
     ...caches,
     ...kept,
+    // The shared compile cache (compilecache.ts): only when sccache is on the runner's PATH.
+    ...(compile
+      ? [
+          "$sc = $null; foreach ($d in $e['PATH'].Split([IO.Path]::PathSeparator)) { foreach ($n in 'sccache.exe', 'sccache') { $f = [IO.Path]::Combine($d, $n); if (-not $sc -and [IO.File]::Exists($f)) { $sc = $f } } }",
+          `$cr = ${psPath(compileRoot(root, projectSlug))}`,
+          `if ($sc) { $e['RUSTC_WRAPPER'] = $sc; $e['SCCACHE_DIR'] = [IO.Path]::Combine($cr, 'sccache'); $e['SCCACHE_CACHE_SIZE'] = '${compile.gb}G'; $e['SCCACHE_SERVER_PORT'] = '${portFor(compileRoot(root, projectSlug))}' }`,
+        ]
+      : []),
     '$p = [Diagnostics.Process]::Start($psi)',
     '$p.WaitForExit()',
     'exit $p.ExitCode',
@@ -446,24 +543,31 @@ export function psPrep(p: Prep): string {
   ].join('\n');
 }
 
-/** Copies stdin to a file in the workspace, then unpacks it (fresh: into src/; slot: incoming, then the same reset as bashUnpack). */
-export function psUnpack(root: string, ws: string, slot: boolean, keep: Keep[] = []): string {
-  const head = [
+/**
+ * The tar on stdin unpacked into the workspace (fresh: src/; slot: .helm/incoming, then psSlotReset). tar.exe reads
+ * stdin itself: Windows PowerShell 5.1 copying [Console] stdin stalls after a few hundred KB over OpenSSH (a big repo
+ * never arrived). Kept short: it goes on the command line (cmd.exe's 8191 characters); the slot reset goes on stdin after.
+ */
+export function psUnpack(root: string, ws: string, slot: boolean): string {
+  return [
     PS_LIB,
     psRoot(root),
     `$WS = InRoot $RR '${relOf(root, ws)}' $false`,
     "if (-not $WS) { Fail 4 'no workspace' }",
-    "$TAR = [IO.Path]::Combine($WS, '.helm', 'code.tar')",
-    '$in = [Console]::OpenStandardInput(); $f = [IO.File]::Create($TAR); $in.CopyTo($f); $f.Close()',
-  ];
-  if (!slot) return [...head, "& tar -x -f $TAR -C ([IO.Path]::Combine($WS, 'src'))", 'if ($LASTEXITCODE) { Fail $LASTEXITCODE "tar failed" }', '[IO.File]::Delete($TAR)'].join('\n');
+    slot ? "& tar -x -m -f - -C ([IO.Path]::Combine($WS, '.helm', 'incoming'))" : "& tar -x -f - -C ([IO.Path]::Combine($WS, 'src'))",
+    'if ($LASTEXITCODE) { Fail $LASTEXITCODE "tar failed" }',
+  ].join('\n');
+}
+
+/** A slot's src/ made exactly the commit unpacked in .helm/incoming (the same reset as bashUnpack). */
+export function psSlotReset(root: string, ws: string, keep: Keep[] = []): string {
   return [
-    ...head,
+    PS_LIB,
+    psRoot(root),
+    `$WS = InRoot $RR '${relOf(root, ws)}' $false`,
+    "if (-not $WS) { Fail 4 'no workspace' }",
     `$KEEP = @(${keep.map((k) => `'${k.path}'`).join(', ')})`,
     "$IN = [IO.Path]::Combine($WS, '.helm', 'incoming'); $S = [IO.Path]::Combine($WS, 'src')",
-    '& tar -x -m -f $TAR -C $IN',
-    'if ($LASTEXITCODE) { Fail $LASTEXITCODE "tar failed" }',
-    '[IO.File]::Delete($TAR)',
     'function Join2($a, $b) { if ($a) { return "$a/$b" } else { return $b } }',
     'function IsDir($p) { return ([IO.Directory]::Exists($p) -and -not (IsLink $p)) }',
     // 1. Out of src/: links, what the commit does not have, what changes between file and folder.
@@ -629,10 +733,11 @@ export async function createWorkspace(opts: { host: Row; project: Row; taskId?: 
     else void slotFreed(host.id, project.id);
     return { error };
   };
-  const caches = cacheVars(host.work_caches).map((v) => `${root}/cache/${pslug}/${v.toLowerCase()}`);
+  const compile = compileFor(project);
+  const caches = [...cacheVars(host.work_caches).map((v) => `${root}/cache/${pslug}/${v.toLowerCase()}`), ...(compile ? [compileRoot(root, pslug)] : [])];
   const setup = String(host.work_setup ?? '');
   const windows = platform === 'windows';
-  const prep: Prep = { root, pslug, ws, slot, setup, caches, wrapper: windows ? psWrapper(host, pslug, keep) : wrapperScript(host, pslug, keep) };
+  const prep: Prep = { root, pslug, ws, slot, setup, caches, wrapper: windows ? psWrapper(host, pslug, keep, compile) : wrapperScript(host, pslug, keep, compile) };
   const made = await transport(host, windows ? psPrep(prep) : bashPrep(prep));
   if (made.code !== 0) {
     run('DELETE FROM host_workspaces WHERE id = ?', id);
@@ -640,10 +745,22 @@ export async function createWorkspace(opts: { host: Row; project: Row; taskId?: 
     return { error: `Could not make the workspace on ${host.name}: ${(made.err || made.out).trim().slice(0, 300)}` };
   }
   const abs = made.out.trim().split('\n').pop()?.trim() ?? '';
-  // The code: git archive of the commit, unpacked on the host (a slot: src/ reset to it file by file).
-  const archive = spawn('git', ['-C', project.path, 'archive', '--format=tar', commit.out], { stdio: ['ignore', 'pipe', 'ignore'] });
-  const unpack = await transport(host, windows ? psUnpack(root, ws, slot, keep) : bashUnpack(ws, slot, keep), archive.stdout);
-  if (unpack.code !== 0) return giveUp(`Could not copy the code to ${host.name}: ${(unpack.err || unpack.out).trim().slice(0, 300)}`);
+  // The code: over HTTP into the host's mirror of the project and checked out (hostdataxfer.ts); where that cannot
+  // be, git archive of the commit unpacked on the host over SSH (a slot: src/ reset to it file by file).
+  const t0 = Date.now();
+  const sent = await sendCode({ host, project, ws: { id, host_id: host.id, project_id: project.id, path: ws }, root, pslug, commit: commit.out, slot, keep });
+  let sentBytes = 'bytes' in sent ? sent.bytes : 0;
+  if ('fallback' in sent) {
+    const archive = spawn('git', ['-C', project.path, 'archive', '--format=tar', commit.out], { stdio: ['ignore', 'pipe', 'ignore'] });
+    archive.stdout.on('data', (d: Buffer) => (sentBytes += d.length));
+    // Fails when no byte moves for STALL_MS, and at the transport's timeout in any case (stopped on the host too).
+    let unpack = await transport(host, windows ? psUnpack(root, ws, slot) : bashUnpack(ws, slot, keep), archive.stdout, null, { stallMs: STALL_MS });
+    archive.kill();
+    if (unpack.code === 0 && windows && slot) unpack = await transport(host, psSlotReset(root, ws, keep));
+    if (unpack.code !== 0) return giveUp(`Could not copy the code to ${host.name}: ${(unpack.err || unpack.out).trim().slice(0, 300)}`);
+    if (!host.is_local) noteThroughput(host.id, sentBytes, Date.now() - t0);
+  }
+  run('UPDATE host_workspaces SET transfer = ?, transfer_note = ?, send_ms = ?, send_bytes = ? WHERE id = ?', host.is_local ? 'local' : 'fallback' in sent ? 'ssh' : 'http', 'fallback' in sent ? sent.fallback : sent.note, Date.now() - t0, sentBytes, id);
   if (slot) run("UPDATE host_workspaces SET removed_at = ? WHERE host_id = ? AND project_id = ? AND slot = 1 AND id != ? AND removed_at IS NULL", now(), host.id, project.id, id);
   run('UPDATE host_workspaces SET note = ? WHERE id = ?', abs, id);
   run('DELETE FROM slot_waits WHERE host_id = ? AND project_id = ? AND agent_id = ?', host.id, project.id, opts.agentId ?? '');
@@ -676,6 +793,7 @@ export async function removeWorkspace(id: string): Promise<string | null> {
   const err = await removeTree(host, rootOf(host), w.path);
   if (err) return err;
   run("UPDATE host_workspaces SET removed_at = ?, state = CASE WHEN state = 'active' THEN 'removed' ELSE state END WHERE id = ?", now(), id);
+  endKeys(id);
   touchProject(w.project_id);
   return null;
 }
@@ -687,7 +805,7 @@ export const resultsDir = (w: Row) => join(ARTIFACT_DIR, 'host-results', w.proje
  * A job ended: its outputs (paths relative to the workspace's src/ or out/) are copied back to resultsDir, then the
  * workspace is removed when it succeeded, or kept KEEP_FAILED_MS when it failed. A slot stays either way, and frees.
  */
-export async function endWorkspace(id: string, ok: boolean, outputs: string[] = []): Promise<{ results: string | null; kept: boolean; slot?: boolean } | { error: string }> {
+export async function endWorkspace(id: string, ok: boolean, outputs: string[] = []): Promise<{ results: string | null; kept: boolean; slot?: boolean; note?: string } | { error: string }> {
   const w = get('SELECT * FROM host_workspaces WHERE id = ?', id);
   if (!w) return { error: 'No such workspace.' };
   if (w.state !== 'active') return { error: `This workspace already ended (${w.state}).` };
@@ -695,36 +813,59 @@ export async function endWorkspace(id: string, ok: boolean, outputs: string[] = 
   if (!host) return { error: 'Its host is gone.' };
   for (const o of outputs) if (!SAFE.test(o) || o.startsWith('/') || o.startsWith('~') || o.startsWith('-') || o.split('/').includes('..')) return { error: `Output "${o}" must be a plain path inside the workspace (src/… or out/…).` };
   let results: string | null = null;
+  let note: string | undefined;
   if (outputs.length) {
     results = resultsDir(w);
     mkdirSync(results, { recursive: true });
-    // The stream comes from the host, which a job could have shaped: kept to a file, checked, then unpacked (safeUntar).
-    const tmp = `${results}.tar`;
-    const file = createWriteStream(tmp);
-    // Listened for before the copy starts: the file may be closed by the time the transport resolves.
-    const closed = new Promise((done) => file.on('close', done));
-    const r = await transport(host, platformOf(host) === 'windows' ? psPack(rootOf(host), w.path, outputs) : bashPack(w.path, outputs), null, file);
-    await closed;
-    if (r.code !== 0) {
-      rmSync(tmp, { force: true });
-      return { error: `Copying the outputs back failed: ${r.err.trim().slice(0, 300)}` };
+    const t0 = Date.now();
+    // Over HTTP where the host can reach Helm (hostdataxfer.ts); otherwise the tar over SSH below.
+    const got = await fetchOutputs(host, w, outputs, results);
+    if ('error' in got) return { error: got.error };
+    if ('bytes' in got) run('UPDATE host_workspaces SET fetch_ms = ?, fetch_bytes = ? WHERE id = ?', Date.now() - t0, got.bytes, id);
+    else {
+      if (got.fallback) note = `The outputs came back over SSH: ${got.fallback}`;
+      const back = await tarBack(host, w, outputs, results);
+      if ('error' in back) return back;
+      if (!host.is_local) noteThroughput(host.id, back.bytes, Date.now() - t0);
+      run("UPDATE host_workspaces SET fetch_ms = ?, fetch_bytes = ?, transfer_note = CASE WHEN ? = '' THEN transfer_note ELSE ? END WHERE id = ?", Date.now() - t0, back.bytes, got.fallback, got.fallback, id);
     }
-    const bad = await safeUntar(tmp, results);
-    rmSync(tmp, { force: true });
-    if (bad) return { error: `The outputs were not taken: ${bad}` };
   }
   run('UPDATE host_workspaces SET state = ?, ended_at = ? WHERE id = ?', ok ? 'done' : 'failed', now(), id);
+  // The job's transfer key stops working with it.
+  endKeys(id);
+  // The compile cache grew with this job's build: measured again in the background for the Disk page.
+  const project = get('SELECT * FROM projects WHERE id = ?', w.project_id);
+  if (project && compileFor(project)) void measure(host).catch(() => {});
   if (w.slot) {
     touchProject(w.project_id);
     await slotFreed(w.host_id, w.project_id);
-    return { results, kept: true, slot: true };
+    return { results, kept: true, slot: true, note };
   }
   if (ok) {
     const err = await removeWorkspace(id);
     if (err) return { error: err };
   }
   touchProject(w.project_id);
-  return { results, kept: !ok };
+  return { results, kept: !ok, note };
+}
+
+/** The outputs over SSH as a tar, checked and unpacked into results (the fallback to HTTP). */
+async function tarBack(host: Row, w: Row, outputs: string[], results: string): Promise<{ bytes: number } | { error: string }> {
+  // The stream comes from the host, which a job could have shaped: kept to a file, checked, then unpacked (safeUntar).
+  const tmp = `${results}.tar`;
+  const file = createWriteStream(tmp);
+  // Listened for before the copy starts: the file may be closed by the time the transport resolves.
+  const closed = new Promise((done) => file.on('close', done));
+  const r = await transport(host, platformOf(host) === 'windows' ? psPack(rootOf(host), w.path, outputs) : bashPack(w.path, outputs), null, file);
+  await closed;
+  if (r.code !== 0) {
+    rmSync(tmp, { force: true });
+    return { error: `Copying the outputs back failed: ${r.err.trim().slice(0, 300)}` };
+  }
+  const bytes = statSync(tmp).size;
+  const bad = await safeUntar(tmp, results);
+  rmSync(tmp, { force: true });
+  return bad ? { error: `The outputs were not taken: ${bad}` } : { bytes };
 }
 
 /**
@@ -805,26 +946,51 @@ export async function sweepWorkspaces(at = now()): Promise<number> {
     }
     await measure(host);
   }
+  pruneBundles();
   return n;
 }
 
-/** Sizes of a host's kept workspaces and slots (du, or a walk on Windows), stored for the Hosts page. */
+/**
+ * Sizes of a host's kept workspaces and slots (du, or a walk on Windows), stored for the Hosts page, and of the
+ * compile caches of the projects that worked there (compile_caches, for the Disk page).
+ */
 export async function measure(host: Row) {
   const ws = all('SELECT id, path FROM host_workspaces WHERE host_id = ? AND removed_at IS NULL', host.id);
-  if (!ws.length) return;
-  const paths = ws.map((w) => String(w.path));
+  const caches = compileCachesOn(host);
+  if (!ws.length && !caches.length) return;
+  const paths = [...ws.map((w) => String(w.path)), ...caches.map((c) => c.path)];
   const r = await transport(host, platformOf(host) === 'windows' ? psSizes(paths) : bashSizes(paths));
   const sizes = r.out.split('\n').map((l) => l.trim());
+  const bytes = (i: number) => (sizes[i] && Number.isFinite(Number(sizes[i])) ? Number(sizes[i]) * 1024 : null);
   ws.forEach((w, i) => {
-    const kb = Number(sizes[i]);
-    if (sizes[i] && Number.isFinite(kb)) run('UPDATE host_workspaces SET bytes = ? WHERE id = ?', kb * 1024, w.id);
+    const b = bytes(i);
+    if (b !== null) run('UPDATE host_workspaces SET bytes = ? WHERE id = ?', b, w.id);
   });
+  caches.forEach((c, i) => {
+    const b = bytes(ws.length + i);
+    if (b !== null) run('INSERT OR REPLACE INTO compile_caches (host_id, project_id, path, bytes, measured_at) VALUES (?,?,?,?,?)', host.id, c.projectId, c.path, b, now());
+  });
+}
+
+/** The compile caches a host may hold: one per project that has had a workspace there and uses the cache. */
+function compileCachesOn(host: Row): { projectId: string; path: string }[] {
+  if (host.is_local) return [];
+  const root = rootOf(host);
+  return all('SELECT p.* FROM projects p WHERE p.id IN (SELECT DISTINCT project_id FROM host_workspaces WHERE host_id = ?)', host.id)
+    .filter((p) => compileFor(p))
+    .map((p) => ({ projectId: p.id, path: `${compileRoot(root, slug(p.name))}/sccache` }))
+    .filter((c) => confined(root, c.path));
+}
+
+/** A project's compile caches on other hosts, as last measured (the Disk page). */
+export function compileCachesOf(projectId: string): Row[] {
+  return all('SELECT c.host_id, h.name AS host, c.path, c.bytes, c.measured_at FROM compile_caches c JOIN hosts h ON h.id = c.host_id WHERE c.project_id = ? ORDER BY h.name', projectId);
 }
 
 /** The Hosts page's list: each host's kept workspaces and slots. */
 export function workspacesView(hostId?: string): Row[] {
   return all(
-    `SELECT w.id, w.host_id, w.project_id, p.name AS project, w.task_id, w.name, w.path, w.commit_sha, w.state, w.bytes, w.created_at, w.ended_at, w.slot
+    `SELECT w.id, w.host_id, w.project_id, p.name AS project, w.task_id, w.name, w.path, w.commit_sha, w.state, w.bytes, w.created_at, w.ended_at, w.slot, w.transfer, w.transfer_note
        FROM host_workspaces w LEFT JOIN projects p ON p.id = w.project_id WHERE w.removed_at IS NULL ${hostId ? 'AND w.host_id = ?' : ''} ORDER BY w.created_at DESC`,
     ...(hostId ? [hostId] : []),
   );

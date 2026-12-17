@@ -1,4 +1,4 @@
-import { all, db, get, now, run, tx } from './db.ts';
+import { addColumn, all, db, get, now, run, tx } from './db.ts';
 import type { Row } from './db.ts';
 import { userZone } from './clock.ts';
 import { dayStart } from './telemetry.ts';
@@ -48,13 +48,7 @@ CREATE TABLE IF NOT EXISTS activity_commands (
   PRIMARY KEY (project_id, day, who, tier, grp)
 );`);
 // Days measured before per-command waits were kept are measured again once (refreshAllActivity).
-if (!(db.prepare('PRAGMA table_info(activity_state)').all() as { name: string }[]).some((c) => c.name === 'commands')) {
-  try {
-    db.exec('ALTER TABLE activity_state ADD COLUMN commands INTEGER NOT NULL DEFAULT 0');
-  } catch (err) {
-    if (!/duplicate column/.test(String((err as Error).message))) throw err;
-  }
-}
+addColumn('activity_state', 'commands', 'INTEGER NOT NULL DEFAULT 0');
 
 const DAY = 86_400_000;
 /**

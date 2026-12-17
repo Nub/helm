@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, useLive, useStream } from './api';
 import { Icon, Tag, ago, href, useAction } from './ui';
+import type { PageSection } from './ui';
 import { NotificationsSetup } from './notify';
 import { TimeZoneSetup } from './timezone';
-import { DiskSummary } from './disk';
+import { InstallEntry } from './install';
+import { HostsPage } from './hosts';
+import { AccountsList } from './accounts';
+import { lazyNamed, loadToolbox } from './lazy';
+import { toolboxRefresh } from './toolboxsignal';
 import { SearchIndexCard } from './search';
 import { PlanLine } from './plan';
+import { InboxCard } from './inbox';
+import type { InboxItem } from './api';
+
+const ToolboxPage = lazyNamed<object>(loadToolbox, 'ToolboxPage', <div className="loading">Loading…</div>);
 
 // Helm's own version and live update (server/liveupdate.ts, nix/live-update.sh): the "Helm <rev>" footer with its
-// "Update available" marker, the Helm page with Update now / Roll back, and surviving the restart an update causes.
+// "Update available" marker, the System page with Update now / Roll back, and surviving the restart an update causes.
 
 type Commit = { rev: string; shortRev: string; date: number; subject: string };
 export type UpdateStatus = {
@@ -141,8 +150,8 @@ export function SideHelmLink({ v, on }: { v: VersionState; on: boolean }) {
   const info = v.info;
   const available = info ? updateAvailable(info) : false;
   return (
-    <a className={`side-link side-helm ${on ? 'on' : ''}`} href={href('helm')}>
-      <Icon name="setup" /> <span className="side-helm-name">Helm</span>
+    <a className={`side-link side-helm ${on ? 'on' : ''}`} href={href('system')}>
+      <Icon name="hosts" /> <span className="side-helm-name">System</span>
       {info && <span className="muted small mono side-helm-rev">{short(info.running.shortRev)}</span>}
       {info?.busy ? <Tag tone="tone-accent">Updating…</Tag> : available ? <Tag tone="tone-accent">Update available</Tag> : null}
     </a>
@@ -154,7 +163,7 @@ export function VersionFooter({ v, className = '' }: { v: VersionState; classNam
   if (!info) return null;
   const available = updateAvailable(info);
   return (
-    <a className={`version-foot ${className}`} href={href('helm')}>
+    <a className={`version-foot ${className}`} href={href('system')}>
       <span className="mono">Helm {short(info.running.shortRev)}</span>
       {info.busy ? <Tag tone="tone-accent">Updating…</Tag> : available ? <Tag tone="tone-accent">Update available</Tag> : null}
     </a>
@@ -212,7 +221,7 @@ export function UpdateBanner({ v }: { v: VersionState }) {
     );
   }
   const s = v.info?.status;
-  if (!s || !watching || s.id !== watching || v.info?.busy || location.hash === href('helm')) return null;
+  if (!s || !watching || s.id !== watching || v.info?.busy || location.hash.startsWith(href('system'))) return null;
   const ok = s.stage === 'healthy' || s.stage === 'unchanged';
   return (
     <div className={`update-banner ${ok ? 'ok' : 'bad'}`} role="status">
@@ -221,7 +230,7 @@ export function UpdateBanner({ v }: { v: VersionState }) {
         <strong>{resultTitle(s)}</strong>
         <span className="muted small">{s.message}</span>
       </span>
-      <a className="btn small quiet" href={href('helm')}>
+      <a className="btn small quiet" href={href('system')}>
         Details
       </a>
       <button
@@ -317,23 +326,52 @@ function Stages({ s }: { s: UpdateStatus }) {
   );
 }
 
-export function HelmPage({ v }: { v: VersionState }) {
-  return (
-    <section className="narrow helm-page">
-      <h1 className="page-title">Helm</h1>
-      <HelmUpdate v={v} />
-      <PlanLine />
-
-      <h2>Disk</h2>
-      <DiskSummary />
-
-      <SearchIndexCard />
-
-      <TimeZoneSetup />
-      <NotificationsSetup />
-    </section>
-  );
+/**
+ * The install-wide settings: the first ten-section half of the System page (system.tsx). A project's Setup keeps only that project's picks.
+ */
+export function useHelmSections(v: VersionState, access?: string | null): PageSection[] {
+  const tools = useLive<{ proposed: number }>('/api/toolbox/count', toolboxRefresh).data?.proposed ?? 0;
+  const sections: PageSection[] = [
+    {
+      id: 'update',
+      title: 'Update',
+      group: 'Helm',
+      body: (
+        <>
+          <UpdateRequest />
+          <HelmUpdate v={v} />
+          <PlanLine />
+        </>
+      ),
+    },
+    { id: 'notifications', title: 'Notifications', titled: false, body: <NotificationsSetup /> },
+    {
+      id: 'device',
+      title: 'This device',
+      body: (
+        <div className="helm-device">
+          <InstallEntry />
+          <TimeZoneSetup />
+          {access && <p className="muted small">{access}</p>}
+        </div>
+      ),
+    },
+    { id: 'accounts', title: 'Claude accounts', body: <AccountsList /> },
+    { id: 'hosts', title: 'Hosts', body: <HostsPage /> },
+    { id: 'tools', title: tools > 0 ? `Tools · ${tools} proposed` : 'Tools', body: <ToolboxPage /> },
+    { id: 'search', title: 'Search index', titled: false, body: <SearchIndexCard /> },
+  ];
+  return sections;
 }
+
+/** The open Update Helm request, answerable here as under Needs you (never a discussion; server/batchclerk.ts). */
+function UpdateRequest() {
+  const item = useLive<{ item: InboxItem | null }>('/api/version/request', (m) => m.type === 'project').data?.item;
+  return item ? <InboxCard item={item} context={false} /> : null;
+}
+
+/** Old links naming a part of a section: the time zone and install are on This device. */
+export const HELM_ALIASES: Record<string, string> = { timezone: 'device', install: 'device', toolbox: 'tools' };
 
 /**
  * The running version, what the release branch holds, and Update now / Roll back with their progress: on the Helm

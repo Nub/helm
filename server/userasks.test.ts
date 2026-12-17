@@ -2,7 +2,12 @@ import './testenv.ts';
 // Table test for userasks.ts: `node --test server/userasks.test.ts` (npm test).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findUserAsks, isUserAsk } from './userasks.ts';
+import { findUserAsks, isUserAsk, judgeUserAsks, ASK_KIND } from './userasks.ts';
+import { SCRATCH } from './testenv.ts';
+import * as db from './db.ts';
+import { defaultStructure } from './structure.ts';
+import { setHaikuStandIn } from './haiku.ts';
+import { setSetting } from './settings.ts';
 
 /** Sentences that say the user must do or decide something. */
 const ASKS = [
@@ -124,4 +129,51 @@ test('findUserAsks picks the sentence out of a reply, skipping code and quotes',
   ].join('\n');
   assert.deepEqual(findUserAsks(reply), ["It now only brings in notes from 0113 onward, and it's waiting on you to add the source in Helm."]);
   assert.deepEqual(findUserAsks(''), []);
+});
+
+// ---------- Haiku's verdict (judgeUserAsks), the patterns as fallback ----------
+
+function project(name: string) {
+  const id = db.newId('pr');
+  db.run('INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)', id, name, SCRATCH, 'Build', 'auto', JSON.stringify(defaultStructure()), db.now(), db.now());
+  return id;
+}
+const TAP = 'The new build is on the test page. Tap Approve on the request when you have tried it.';
+const NOTHING = 'Merged and released to the test page. Nothing is needed from you; the next task starts by itself.';
+
+// Stand-in: an ask is a post that tells the user to tap, press or approve something.
+setHaikuStandIn((kind, prompt) => {
+  assert.equal(kind, ASK_KIND);
+  const posts = [...prompt.matchAll(/<post n="(\d+)">\n([\s\S]*?)\n<\/post>/g)];
+  const hit = posts.find((p) => /\b(?:Tap|Press|Approve)\b/.test(p[2]) && !/Nothing is needed/.test(p[2]));
+  const sentence = hit ? hit[2].split(/(?<=\.)\s+/).find((s) => /\bTap\b/.test(s)) ?? hit[2] : '';
+  return hit
+    ? { verdict: 'asks', post: Number(hit[1]), sentence, confidence: 0.9, reason: 'asks for a tap' }
+    : { verdict: 'none', post: -1, sentence: '', confidence: 0.9, reason: 'says nothing is needed' };
+});
+
+test('Haiku: a post asking for a tap is flagged with its sentence; one saying nothing is needed is not', async () => {
+  const p = project('ua');
+  const yes = await judgeUserAsks(p, [NOTHING, TAP], 'a1:1');
+  assert.equal(yes.by, 'haiku');
+  assert.deepEqual(yes.asks, [{ post: 1, sentence: 'Tap Approve on the request when you have tried it.' }]);
+  const no = await judgeUserAsks(p, [NOTHING], 'a1:2');
+  assert.equal(no.by, 'haiku');
+  assert.deepEqual(no.asks, []);
+  assert.deepEqual(db.all('SELECT verdict FROM haiku_decisions WHERE kind = ? AND project_id = ? ORDER BY id', ASK_KIND, p).map((r) => r.verdict), ['asks', 'none']);
+});
+
+test('Haiku off or unsure: the patterns decide', async () => {
+  const off = project('ua-off');
+  setSetting(off, 'haiku_checks', false);
+  const r = await judgeUserAsks(off, [NOTHING, 'Please tap Approve on the request.'], 'a2:1');
+  assert.equal(r.by, 'patterns');
+  assert.deepEqual(r.asks, [{ post: 1, sentence: 'Please tap Approve on the request.' }]);
+  assert.deepEqual((await judgeUserAsks(off, [NOTHING], 'a2:2')).asks, []);
+  // A broken answer is "unsure": the patterns again.
+  setHaikuStandIn(() => ({ verdict: 'maybe' }));
+  const on = project('ua-unsure');
+  const u = await judgeUserAsks(on, ['Please tap Approve on the request.'], 'a3:1');
+  assert.equal(u.by, 'patterns');
+  assert.equal(u.asks.length, 1);
 });

@@ -105,7 +105,8 @@ export const config = {
   claudePath: findClaude(),
   /**
    * Trust X-Helm-Signed-In from the loopback proxy (see decideProxySignIn in server/lan.ts). The value is the gate's
-   * name shown in the UI ("docs.example.com"); "1" for none. Unset or empty: off.
+   * name shown in the UI ("docs.example.com"); "1" for none. Unset or empty: off. Set, the passphrase is off (api.ts):
+   * only the gate and the local network get in.
    */
   trustProxySignIn: (process.env.HELM_TRUST_PROXY_SIGNIN ?? '').trim(),
   /** Let clients on the local network in without the passphrase (see server/lan.ts). */

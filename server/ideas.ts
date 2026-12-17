@@ -144,6 +144,7 @@ export function updateFrame(f: Row, input: { name?: unknown; x?: unknown; y?: un
 export function deleteFrame(f: Row) {
   tx(() => {
     run('DELETE FROM idea_frames WHERE id = ?', f.id);
+    run('DELETE FROM idea_arrows WHERE from_id = ? OR to_id = ?', f.id, f.id);
     assignFrames(f.project_id);
   });
 }
@@ -216,6 +217,7 @@ export function updateCard(c: Row, input: { x?: unknown; y?: unknown; w?: unknow
 export function deleteCard(c: Row) {
   const img = c.image_id ? getAttachment(c.image_id) : undefined;
   run('DELETE FROM idea_cards WHERE id = ?', c.id);
+  run('DELETE FROM idea_arrows WHERE from_id = ? OR to_id = ?', c.id, c.id);
   if (img && img.owner_kind === IDEA_OWNER && img.owner_id === c.id) deleteAttachment(img);
 }
 

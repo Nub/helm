@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, useStream } from './api';
-import type { Agent, AgentEvent, ProjectState, RunningCommand, Task, TaskDetail } from './api';
+import type { Agent, AgentEvent, ProjectState, RunningCommand, Task, TaskDetail, TaskDiscovery } from './api';
 import { InboxCard } from './inbox';
+import { isJob } from './jobs';
 import { Fold } from './fold';
 import { Markdown, Status, ago, href, PlainRefs, useTick } from './ui';
 
@@ -104,8 +105,6 @@ export function actionText(e: AgentEvent): string {
       return of('Asking you:', sum);
     case 'ask_manager':
       return 'Asking its manager';
-    case 'request_review':
-      return 'Asking for review';
     case 'message_agent':
       return of('Messaging', sum);
     case 'spawn_agent':
@@ -190,7 +189,7 @@ const ACTIONS_ON_TAP = 5;
  * working one what it is doing this moment, from its newest tool call ("Editing …/web/src/tasks.tsx · 2 min"), with
  * its last five on tap. `max`: the title strip shows the first line only.
  */
-export function TaskAgents({ agents, driverId, pid, max }: { agents: Agent[]; driverId?: string | null; pid: string; max?: number }) {
+export function TaskAgents({ agents, driverId, pid, max, hasJobs = false }: { agents: Agent[]; driverId?: string | null; pid: string; max?: number; hasJobs?: boolean }) {
   const on = agents.filter((a) => a.status !== 'closed' && a.status !== 'done');
   const busy = (a: Agent) => BUSY.includes(a.status);
   const sorted = [...on].sort((a, b) => Number(busy(b)) - Number(busy(a)) || Number(b.id === driverId) - Number(a.id === driverId));
@@ -204,7 +203,9 @@ export function TaskAgents({ agents, driverId, pid, max }: { agents: Agent[]; dr
         const recent = busy(a) ? [...(actions[a.id] ?? [])].reverse() : [];
         const now = recent[0];
         // Between turns with work in hand (server/busy.ts): what it waits on, not its last tool call.
-        const line = a.busy_between_turns ? a.status_line : now ? actionText(now) : '';
+        let line = a.busy_between_turns ? a.status_line : now ? actionText(now) : '';
+        // The job's banner below says what it waits on: not the same thing twice.
+        if (hasJobs && a.busy_between_turns && /^Waiting (on|for) /.test(line) && !/^Waiting on (subagent|a review|an answer)/.test(line)) line = '';
         // How long since that action began, on the name's row so a long action never cuts it off.
         const since = now ? duration(Date.now() - now.ts).replace('under a minute', 'just now') : '';
         const head = (
@@ -245,10 +246,12 @@ export function TaskAgents({ agents, driverId, pid, max }: { agents: Agent[]; dr
 /** The commands running for the task now, one per line: what it is, the host of a heavy job, and how long so far. */
 export function TaskCommands({ commands }: { commands?: RunningCommand[] }) {
   useTick(15_000);
-  if (!commands?.length) return null;
+  // Jobs show above as banners (jobs.tsx).
+  const plain = (commands ?? []).filter((c) => !isJob(c));
+  if (!plain.length) return null;
   return (
     <ul className="task-commands small">
-      {commands.map((c) => {
+      {plain.map((c) => {
         const what = c.label || c.command.replace(/^cd \S+\s*&&\s*/, '');
         const took = duration(Date.now() - c.started_at).replace('under a minute', 'just started');
         return (
@@ -275,6 +278,32 @@ export function Latest({ t, final = false }: { t: Task; final?: boolean }) {
     <Fold kind="status" title={`${final ? 'Final status' : 'Latest status'}${t.summary_at ? ` · ${ago(t.summary_at)}` : ''}`} className="now-summary" label="Latest status">
       <Markdown text={t.status_summary} />
     </Fold>
+  );
+}
+
+// ---------- Discoveries ----------
+
+const DISCOVERY_LABEL: Record<TaskDiscovery['kind'], string> = { finding: 'Finding', dead_end: 'Dead end', decision: 'Decision', knowledge: 'Knowledge' };
+
+/**
+ * What the task taught us (server/discoveries.ts): findings and dead ends its agents recorded, its decisions and the
+ * knowledge notes its agents wrote, newest first, one muted line each. Hidden when there are none.
+ */
+export function Discoveries({ items, pid }: { items?: TaskDiscovery[]; pid: string }) {
+  if (!items?.length) return null;
+  return (
+    <ul className="task-discoveries" aria-label="Discoveries">
+      {items.map((d) => {
+        const url = d.kind === 'knowledge' ? href('p', pid, 'setup', 'knowledge') : /^https?:\/\//.test(d.link) ? d.link : '';
+        const text = <PlainRefs text={d.text} strip />;
+        return (
+          <li key={d.key} className={`disc-${d.kind}`} title={d.link && !url ? d.link : undefined}>
+            <span className="disc-kind">{DISCOVERY_LABEL[d.kind]}</span>
+            {url ? <a href={url}>{text}</a> : <span>{text}</span>}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

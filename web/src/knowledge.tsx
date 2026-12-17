@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { Fold, jumpTo } from './fold';
 import { api, useLive } from './api';
 import type { KnowledgeNote, KnowledgeState, ProjectState, SettingGroup } from './api';
 import { Switch } from './notify';
@@ -17,29 +16,18 @@ const directorOf = (s: ProjectState) =>
 
 const n = (x: number) => x.toLocaleString();
 
-/** Setup's Knowledge section (#/p/<id>/setup/knowledge opens it and scrolls to it). Collapsed until opened. */
-export function KnowledgePage({ s, focus }: { s: ProjectState; focus?: string }) {
-  useEffect(() => {
-    if (focus === 'knowledge') jumpTo('#setup-knowledge', { fold: 'setup-knowledge' });
-  }, [focus]);
+/** Setup's Knowledge section (#/p/<id>/setup/knowledge). */
+export function KnowledgePage({ s }: { s: ProjectState; focus?: string }) {
   return (
     <div id="setup-knowledge">
-      <Fold kind="setup-knowledge" title="Knowledge" openByDefault={false} className="flat-fold">
-        <KnowledgeNotes s={s} focused={focus === 'knowledge'} />
-      </Fold>
+      <KnowledgeNotes s={s} />
     </div>
   );
 }
 
-function KnowledgeNotes({ s, focused }: { s: ProjectState; focused: boolean }) {
+function KnowledgeNotes({ s }: { s: ProjectState }) {
   const pid = s.project.id;
   const { data, error } = useLive<KnowledgeState>(`/api/projects/${pid}/knowledge`, (m) => m.type === 'project' && m.projectId === pid);
-  // Setup's sections above load at their own pace and push this one down: scroll to it again once they have.
-  useEffect(() => {
-    if (!focused || !data) return;
-    const t = setTimeout(() => document.getElementById('setup-knowledge')?.scrollIntoView({ block: 'start' }), 400);
-    return () => clearTimeout(t);
-  }, [focused, !!data]);
   const [adding, setAdding] = useState(false);
   // When the user had last opened this page before now: notes agents wrote since are marked for a human glance.
   const [since, setSince] = useState<number | undefined>(undefined);

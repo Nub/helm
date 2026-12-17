@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
-import { all, db, get, newId, now, run } from './db.ts';
+import { addColumn, all, db, get, newId, now, run } from './db.ts';
+import { moveRequest } from './reqstate.ts';
 import type { Row } from './db.ts';
 import { touchProject } from './store.ts';
 import { clockText } from './clock.ts';
@@ -52,9 +53,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS watches (
 CREATE INDEX IF NOT EXISTS watches_project ON watches(project_id);`);
 // A command watch runs only the exact command the user approved (commandKey); until then it waits, paused if it
 // existed before approval was asked for. Added with the column: any command watch from before is paused once.
-if (!(db.prepare('PRAGMA table_info(watches)').all() as { name: string }[]).some((c) => c.name === 'approved_command')) {
-  db.exec('ALTER TABLE watches ADD COLUMN approved_command TEXT');
-  db.exec('ALTER TABLE watches ADD COLUMN approval_request TEXT');
+addColumn('watches', 'approval_request', 'TEXT');
+if (addColumn('watches', 'approved_command', 'TEXT')) {
   db.exec(`UPDATE watches SET state = 'paused', last_error = 'Waits for the user to approve its command.' WHERE json_extract(measure, '$.kind') = 'command'`);
 }
 
@@ -158,7 +158,7 @@ export const DECLINE = 'Decline';
 function askApproval(w: Row, by: string) {
   const m = JSON.parse(w.measure) as Extract<Measure, { kind: 'command' }>;
   const key = commandKey(m)!;
-  if (w.approval_request) run("UPDATE inbox SET status = 'dismissed', answer = 'Replaced by a newer command', answered_at = ? WHERE id = ? AND status = 'open'", now(), w.approval_request);
+  if (w.approval_request) moveRequest(w.approval_request, 'dismissed', { answer: 'Replaced by a newer command' }, { from: ['open'] });
   const req = createRequest({
     projectId: w.project_id,
     agentId: null,
@@ -197,7 +197,7 @@ export function approveWatch(id: string, key?: string): string | null {
   if (!now_) return 'This watch runs no command.';
   if (key && key !== now_) return 'The command changed since; approve the new one.';
   run("UPDATE watches SET approved_command = ?, state = 'active', last_error = NULL, error_noted = 0, updated_at = ? WHERE id = ?", now_, now(), id);
-  if (w.approval_request) run("UPDATE inbox SET status = 'answered', answer = ?, answered_at = ? WHERE id = ? AND status = 'open'", APPROVE, now(), w.approval_request);
+  if (w.approval_request) moveRequest(w.approval_request, 'answered', { answer: APPROVE }, { from: ['open'] });
   touchProject(w.project_id);
   return null;
 }

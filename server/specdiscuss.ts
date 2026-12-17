@@ -26,7 +26,8 @@ import { carryCards, settleCardRequests } from './speccards.ts';
 const HELM: Author = { author: 'system', name: 'Helm' };
 const OWNER: Editor = { author: 'user', name: 'You' };
 
-export const FIELDS = ['title', 'summary', 'body', 'tags', 'section'] as const;
+// status: only 'dropped' is proposed, to cut an entry (a Shrink pass's merges and cuts).
+export const FIELDS = ['title', 'summary', 'body', 'tags', 'section', 'status'] as const;
 export type Field = (typeof FIELDS)[number];
 export type Fields = {
   title: string;
@@ -34,6 +35,7 @@ export type Fields = {
   body: string;
   tags: string[];
   section: string;
+  status: string;
 };
 const FIELD_NAME: Record<Field, string> = {
   title: 'title',
@@ -41,6 +43,7 @@ const FIELD_NAME: Record<Field, string> = {
   body: 'text',
   tags: 'tags',
   section: 'section',
+  status: 'status',
 };
 
 /** The proposable fields of an entry as they are now; section by its path, "Combat / Weapons" ('' for none). */
@@ -52,6 +55,7 @@ export function entryFields(doc: Row): Fields {
     body: doc.body ?? '',
     tags: parseTags(doc.tags),
     section,
+    status: doc.status ?? 'active',
   };
 }
 
@@ -165,6 +169,7 @@ export type ProposalInput = {
   body?: string;
   tags?: string[];
   section?: string;
+  status?: 'dropped';
   rationale: string;
 };
 
@@ -201,6 +206,7 @@ export function proposeEdit(agent: Row, docRef: string, discRef: string, input: 
     if (r && 'section' in r && r.section.id === doc.section_id) wanted.section = now_.section;
     else if (r && 'error' in r && !r.missing) return { error: r.error };
   }
+  if (input.status === 'dropped') wanted.status = 'dropped';
   if (wanted.title === '') return { error: 'The title cannot be empty.' };
   const changes: Partial<Fields> = {};
   const base: Partial<Fields> = {};
@@ -334,6 +340,7 @@ export function applyProposal(p: Row, wordingOnly: boolean): { error: string; co
   if (changes.summary !== undefined) input.summary = changes.summary;
   if (changes.body !== undefined) input.body = changes.body;
   if (changes.tags !== undefined) input.tags = changes.tags;
+  if (changes.status !== undefined) input.status = changes.status;
   if (changes.section !== undefined) {
     const r = changes.section ? ensureSectionPath(doc.project_id, changes.section) : null;
     if (r && 'error' in r) return { error: r.error, code: 409 };

@@ -28,7 +28,7 @@ export const ENTRY = 'entry';
 export const STEERABLE = [ENTRY, 'goal', 'design'];
 /** Where content that used to be a decision or note entry goes now. */
 export const NOT_A_KIND =
-  'Decisions and notes are no longer Spec entries. Record a decision as the conclusion of a discussion, as the outcome in a task\'s thread, or with log_journal (kind decision, doc = the entry it concerns): it then shows in that entry\'s history. Put lasting context in the entry\'s own text.';
+  'Decisions and notes are not Spec entries. A decision changes the entry it concerns: update that entry\'s text (or create one for something new), then record the decision as a discussion\'s conclusion or with log_journal (kind decision, doc = the entry): it shows in that entry\'s history.';
 export const QUIET_MS = Math.max(1, Number(process.env.HELM_SPEC_QUIET_SECONDS ?? 120)) * 1000;
 const HELM: Author = { author: 'system', name: 'Helm' };
 

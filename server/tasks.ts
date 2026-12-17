@@ -1,13 +1,14 @@
 import { all, get, newId, now, run, tx } from './db.ts';
+import { settleForTaskState } from './reqstate.ts';
+import { taskDiscoveries } from './discoveries.ts';
 import type { Row } from './db.ts';
 import { noteFollowups, recordTaskTelemetry } from './telemetry.ts';
 import { reportsTaskDone } from './reports.ts';
 import { applyImportance } from './spec.ts';
-import { answerAttachments, attachmentView, listAttachments, messageAttachments, taskAttachmentCount } from './attachments.ts';
+import { attachmentView, taskAttachmentCount } from './attachments.ts';
 import { agentView, alongsideLine, checklistProgress, currentTool, driverView, getChecklist, inboxView, progressOn, taskLine, touchProject, withFeedback } from './store.ts';
 import { holderView, needsView } from './requests.ts';
 import { watchView } from './taskwatch.ts';
-import { findUserAsks } from './userasks.ts';
 import { notifyPlanReady, notifyTaskDone, safe } from './notify.ts';
 import { ringBell } from './bell.ts';
 import { blockedReason, nowReady, waitsView } from './waits.ts';
@@ -15,7 +16,7 @@ import { proposalSummary, proposalView, renderProposal, reviewView } from './pin
 import { clockText } from './clock.ts';
 import { durationText, shipText, taskTimes } from './worktime.ts';
 import { checkAtRest, stateRefusal, taskHeld } from './projectmode.ts';
-import { taskTokens } from './usage.ts';
+import { taskResent, taskWork, workTotal } from './usage.ts';
 import { checkLine } from './progress.ts';
 
 /**
@@ -146,7 +147,8 @@ export function createTask(
   return created;
 }
 
-export function setTaskState(task: Row, state: string, by: Author, why = '') {
+/** `answering`: a request whose own answer made this change (its inline action); that answer settles it. */
+export function setTaskState(task: Row, state: string, by: Author, why = '', answering?: string) {
   if (task.state === state) return;
   // The start of the stretch of work this change ends: "a result to look at" is what was posted since (notify.ts).
   const stretchStart = (get("SELECT MAX(created_at) AS t FROM task_messages WHERE task_id = ? AND kind = 'state'", task.id)?.t as number) ?? task.created_at;
@@ -156,6 +158,8 @@ export function setTaskState(task: Row, state: string, by: Author, why = '') {
     if (state === 'paused') run('UPDATE tasks SET paused_by = ?, paused_from = ? WHERE id = ?', by.author === 'user' ? 'user' : (by.id ?? 'user'), task.state, task.id);
     else run('UPDATE tasks SET paused_by = NULL, paused_from = NULL WHERE id = ?', task.id);
     addTaskMessage(task, { author: 'system', name: 'Helm' }, `${by.name} moved it from ${STATE_LABEL[task.state]} to ${STATE_LABEL[state]}${why ? `: ${why}` : '.'}`, 'state');
+    // The requests this change answers (Approve, Start, Resume asked on a card) or ends (a dropped task's) settle with it.
+    settleForTaskState(task.id, task.state, state, by.author === 'user', by.name, answering);
     if (state === 'done') {
       // What was fixed goes to each of its reports with the status (reports.ts).
       const fixed = reportsTaskDone(task.id, task.status_summary ?? '');
@@ -174,6 +178,11 @@ export function setTaskState(task: Row, state: string, by: Author, why = '') {
     }
   }
   if (state === 'active') followDriver(task.id);
+  // Its worktrees go once its agents have had a minute to finish (server/janitor.ts): clean ones removed (branch kept),
+  // dirty ones lose only ignored build output.
+  if (state === 'done' && !isDiscussion(task)) {
+    void import('./janitor.ts').then((j) => j.afterTaskDoneSoon(task.id)).catch((err) => console.error('Janitor (task done):', err));
+  }
   // The user's own Start, Approve or Resume is never refused by the director's rules (workrules.ts); a task with no tier
   // yet takes the default.
   if (state === 'active' && by.author === 'user') run("UPDATE tasks SET tier = 'skilled', tier_reason = 'started by the user' WHERE id = ? AND tier IS NULL", task.id);
@@ -341,6 +350,13 @@ export function previewRow(p: Row): Row {
   return withFeedback({ id: p.id, project_id: p.project_id, kind: p.kind, title: p.title, caption: p.caption, file: p.file, content: p.content, agent_id: p.agent_id, task_id: p.task_id, created_at: p.created_at });
 }
 
+/** When the agent of a task the watchdog marked Stuck went silent (watchdog.ts), or null. Read-only. */
+function stuckSince(t: Row): number | null {
+  if (t.kind !== 'task' || t.state !== 'active') return null;
+  const r = get('SELECT silent_since, stuck_at FROM task_watch WHERE task_id = ?', t.id);
+  return r?.stuck_at != null ? Number(r.silent_since ?? r.stuck_at) : null;
+}
+
 /** A task row with what the Overview shows about it. */
 export function taskView(t: Row, drivers?: Map<string, Row | null>): Row {
   // A list shares its drivers (a builder drives many tasks): each is read once per list.
@@ -368,7 +384,9 @@ export function taskView(t: Row, drivers?: Map<string, Row | null>): Row {
     last: last ?? null,
     thumb: thumb ? previewRow(thumb) : null,
     ...needs,
-    ...unfiledNeed(t, needs.needs_response),
+    // What the task needs from the user shows only while the request carrying it is open: "waiting on you" is derived
+    // from open requests, so the two never disagree.
+    needs_from_user: t.needs_request_id && needs.requests.some((r) => r.id === t.needs_request_id) ? t.needs_from_user : null,
     attach_count: taskAttachmentCount(t.id),
     ...watchView(t),
     ...waitsView(t.id),
@@ -378,13 +396,19 @@ export function taskView(t: Row, drivers?: Map<string, Row | null>): Row {
     // A discussion opened to find a task's Spec entry ("No Spec entry · Discuss", specdiscuss.ts): that task.
     about: t.about_task ? (get('SELECT id, title, state, kind FROM tasks WHERE id = ?', t.about_task) ?? null) : null,
     proposal: proposalSummary(t.id),
+    pause: pauseView(t),
     holder: holderView(t),
     // Not running while the project winds down or is stopped, with nobody on it (projectmode.ts).
     held: taskHeld(t),
-    // Tokens its agents' turns used while on it (usage.ts).
-    tokens: taskTokens(t.id),
+    // Its work tokens (new input and output, subagents' too), growing call by call; the context its calls re-sent apart,
+    // and its first builder's starting size (usage.ts).
+    tokens: workTotal(taskWork(t.id)),
+    resent: taskResent(t.id),
+    start_context: t.start_context ?? null,
     // Why the progress check flagged it, or null (progress.ts).
     check: checkLine(t),
+    // Marked Stuck by the watchdog (watchdog.ts): when its agent went silent mid-turn, or null.
+    stuck_since: stuckSince(t),
     // Work time (never time it waited on the user) and, once done, time to ship (worktime.ts).
     ...workView(t),
     // The reports it is for, and the task it was merged into (merge.ts).
@@ -393,18 +417,6 @@ export function taskView(t: Row, drivers?: Map<string, Row | null>): Row {
   };
 }
 
-/**
- * A task that says it needs the user but has no open request: its status summary or the director's last post in its
- * thread asks something of the user (userasks.ts), or needs_from_user is set, while the task is active, waiting or
- * paused. Nothing shows under Needs response for it, so the row flags it. Derived, never stored.
- */
-export function unfiledNeed(t: Row, openRequests: number): { waiting_on_user_without_request: boolean; unfiled_need: string | null } {
-  const none = { waiting_on_user_without_request: false, unfiled_need: null };
-  if (openRequests > 0 || !['active', 'waiting', 'paused'].includes(t.state)) return none;
-  const post = get("SELECT body FROM task_messages WHERE task_id = ? AND author = 'director' AND kind = 'message' ORDER BY id DESC LIMIT 1", t.id)?.body ?? '';
-  const said = t.needs_from_user || findUserAsks(t.status_summary ?? '')[0] || findUserAsks(post)[0];
-  return said ? { waiting_on_user_without_request: true, unfiled_need: said } : none;
-}
 
 export function listTasks(projectId: string): Row[] {
   const drivers = new Map<string, Row | null>();
@@ -426,11 +438,100 @@ export function linkedViews(t: Row): { discussions: Row[]; tasks: Row[] } {
 /** Whether a row was a discussion before (part of) its history: a discussion, or a task that became one in place. */
 export const hasDiscussionEra = (t: Row) => isDiscussion(t) || t.became_task_at != null;
 
+/**
+ * A paused task's pause: the thread line setTaskState wrote ("<who> moved it from Active to Paused: <why>"), shown with
+ * Resume in its thread and in the project chat log. Null while it is not paused.
+ */
+export function pauseView(t: Row): { key: string; ts: number; text: string } | null {
+  if (t.state !== 'paused') return null;
+  const m = get(`SELECT id, body, created_at FROM task_messages WHERE task_id = ? AND kind = 'state' AND body LIKE ? ORDER BY id DESC LIMIT 1`, t.id, `% to ${STATE_LABEL.paused}%`);
+  return m ? { key: `m${m.id}`, ts: m.created_at, text: m.body } : null;
+}
+
 /** The discussion-era part of a row's timeline: all of a discussion's, or a converted task's before it became one. */
 export function discussionEra(t: Row): Row[] {
   if (isDiscussion(t)) return taskTimeline(t.id);
   if (t.became_task_at == null) return [];
   return taskTimeline(t.id).filter((i) => i.ts < t.became_task_at);
+}
+
+/** A thread item's place: oldest first by time, then by key in plain string order (the same in JS and in SQL). */
+export type ThreadCursor = { ts: number; key: string };
+/** Thread items per page of a task's history (GET /api/tasks/:id and its /timeline). */
+export const THREAD_PAGE = 30;
+/** Characters of one item's text sent with a page; the rest comes from GET /api/tasks/:id/item/:key. */
+export const ITEM_TEXT_MAX = 8000;
+
+const byPlace = (a: Row | { ts: number; key: string }, b: Row | { ts: number; key: string }) => a.ts - b.ts || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
+type Source = { prefix: string; select: string; from: string; where: string; ts: string; col: string; id: string };
+
+/**
+ * The sources of a task's timeline, one query each. `ts` and `id` are SQL expressions (`col`: the ts column's name in a
+ * row); an item's key is `prefix` and its id. Paged, each source returns its newest rows before the cursor (ORDER BY
+ * ts DESC, key DESC LIMIT n), so a page is the newest n of the merged lists.
+ */
+const SOURCES: Source[] = [
+  { prefix: 'm', select: 'm.*', from: 'task_messages m', where: 'm.task_id = ?', ts: 'm.created_at', col: 'created_at', id: 'm.id' },
+  // Requests to the user (questions, permissions, team changes). Held ones (filed this turn, requests.ts) are not shown
+  // yet; a withdrawn one shows with its reason.
+  { prefix: 'q', select: 'i.*, ag.name AS agent_name', from: 'inbox i LEFT JOIN agents ag ON ag.id = i.agent_id', where: "i.task_id = ? AND i.status != 'held'", ts: 'i.created_at', col: 'created_at', id: 'i.id' },
+  // A question's answer is also the user's turn in the conversation, so it shows as their message; a withdrawn one has none.
+  { prefix: 'a', select: 'i.*', from: 'inbox i', where: "i.task_id = ? AND i.status NOT IN ('held', 'withdrawn') AND i.answered_at IS NOT NULL AND i.answered_at != 0 AND i.kind IN ('question', 'action')", ts: 'i.answered_at', col: 'answered_at', id: 'i.id' },
+  { prefix: 'c', select: 'c.*, ag.name AS asker_name, mg.name AS manager_name', from: 'consults c LEFT JOIN agents ag ON ag.id = c.asker_id LEFT JOIN agents mg ON mg.id = c.manager_id', where: 'c.task_id = ?', ts: 'c.created_at', col: 'created_at', id: 'c.id' },
+  { prefix: 'p', select: 'p.*', from: 'previews p', where: 'p.task_id = ?', ts: 'p.created_at', col: 'created_at', id: 'p.id' },
+  { prefix: 'j', select: 'j.*, ag.name AS agent_name', from: 'journal j LEFT JOIN agents ag ON ag.id = j.agent_id', where: 'j.task_id = ?', ts: 'j.ts', col: 'ts', id: 'j.id' },
+];
+
+/** A source's paged query: its rows before a cursor, newest first. Written as a range on ts so a (task_id, ts) index bounds it. */
+const pagedSql = (s: Source) => `SELECT ${s.select} FROM ${s.from} WHERE ${s.where} AND ${s.ts} <= ? AND (${s.ts} < ? OR '${s.prefix}' || ${s.id} < ?) ORDER BY ${s.ts} DESC, '${s.prefix}' || ${s.id} DESC LIMIT ?`;
+const newestSql = (s: Source) => `SELECT ${s.select} FROM ${s.from} WHERE ${s.where} ORDER BY ${s.ts} DESC, '${s.prefix}' || ${s.id} DESC LIMIT ?`;
+
+/** The paged queries, for EXPLAIN QUERY PLAN in tests. */
+export const threadPageSql = () => SOURCES.flatMap((s) => [pagedSql(s), newestSql(s)]);
+
+/** One source's rows: all of them, its newest `limit` (before `before`), or the one with id `id`. */
+function sourceRows(s: Source, taskId: string, opts: { before?: ThreadCursor | null; limit?: number; id?: string } = {}): Row[] {
+  if (opts.id != null) return all(`SELECT ${s.select} FROM ${s.from} WHERE ${s.where} AND ${s.id} = ?`, taskId, s.prefix === 'm' || s.prefix === 'j' ? Number(opts.id) : opts.id);
+  if (opts.limit == null) return all(`SELECT ${s.select} FROM ${s.from} WHERE ${s.where}`, taskId);
+  const b = opts.before;
+  return b ? all(pagedSql(s), taskId, b.ts, b.ts, b.key, opts.limit) : all(newestSql(s), taskId, opts.limit);
+}
+
+/** Attachments of many owners of one kind in one query, by owner id. */
+function attachmentsOf(kind: string, ids: string[]): Map<string, Row[]> {
+  const map = new Map<string, Row[]>();
+  if (!ids.length) return map;
+  for (const a of all(`SELECT * FROM attachments WHERE owner_kind = ? AND owner_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at, id`, kind, ...ids)) {
+    map.set(a.owner_id, [...(map.get(a.owner_id) ?? []), attachmentView(a)]);
+  }
+  return map;
+}
+
+/** Thread items from each source's rows, oldest first, with their attachments read once for all of them. */
+function buildItems(taskId: string, rows: Map<string, Row[]>): Row[] {
+  const items: Row[] = [];
+  const msgs = rows.get('m') ?? [];
+  const files = attachmentsOf('message', msgs.map((m) => String(m.id)));
+  const eventFiles = attachmentsOf('event', msgs.filter((m) => m.event_id != null).map((m) => String(m.event_id)));
+  const answerFiles = attachmentsOf('inbox', (rows.get('a') ?? []).map((i) => String(i.id)));
+  // A proposed conclusion shows its Conclude button only while the discussion is open.
+  const open = msgs.some((m) => m.conclude) && !!get("SELECT 1 AS x FROM tasks WHERE id = ? AND kind = 'discussion' AND state = 'open'", taskId);
+  for (const m of msgs) {
+    items.push({ key: `m${m.id}`, ts: m.created_at, type: m.kind, author: m.author, name: m.author_name, body: m.body, filed: m.event_id != null, interject: !!m.interject, conclude: open && m.conclude ? { task: taskId, message: m.id } : undefined, attachments: files.get(String(m.id)) ?? (m.event_id != null ? (eventFiles.get(String(m.event_id)) ?? []) : []) });
+  }
+  for (const i of rows.get('q') ?? []) items.push({ key: `q${i.id}`, ts: i.created_at, type: 'question', inbox_id: i.id, request: inboxView(i) });
+  for (const i of rows.get('a') ?? []) items.push({ key: `a${i.id}`, ts: i.answered_at, type: 'answer', title: i.title, status: i.status, body: i.answer, attachments: answerFiles.get(String(i.id)) ?? [] });
+  // Questions and review requests between agents working on it (consults.ts), each as one row with its answer.
+  for (const c of rows.get('c') ?? []) {
+    items.push({
+      key: `c${c.id}`, ts: c.created_at, type: 'consult', kind: c.kind, asker: c.asker_name ?? 'An agent', manager: c.manager_name ?? 'its manager',
+      question: c.question, status: c.status, answer: c.answer, verdict: c.verdict, answered_at: c.answered_at,
+    });
+  }
+  for (const p of rows.get('p') ?? []) items.push({ key: `p${p.id}`, ts: p.created_at, type: 'preview', preview: previewRow(p) });
+  for (const j of rows.get('j') ?? []) items.push({ key: `j${j.id}`, ts: j.ts, type: 'journal', kind: j.kind, title: j.title, body: j.body, name: j.agent_name ?? 'You' });
+  return items.sort(byPlace);
 }
 
 /**
@@ -439,38 +540,93 @@ export function discussionEra(t: Row): Row[] {
  * previews and journal entries.
  */
 export function taskTimeline(taskId: string): Row[] {
-  const items: Row[] = [];
-  const files = messageAttachments(taskId);
-  const answerFiles = answerAttachments(taskId);
-  // A proposed conclusion shows its Conclude button only while the discussion is open.
-  const open = get("SELECT 1 AS x FROM tasks WHERE id = ? AND kind = 'discussion' AND state = 'open'", taskId);
-  for (const m of all('SELECT * FROM task_messages WHERE task_id = ? ORDER BY id', taskId)) {
-    items.push({ key: `m${m.id}`, ts: m.created_at, type: m.kind, author: m.author, name: m.author_name, body: m.body, filed: m.event_id != null, interject: !!m.interject, conclude: open && m.conclude ? { task: taskId, message: m.id } : undefined, attachments: files.get(m.id) ?? (m.event_id != null ? listAttachments('event', String(m.event_id)).map(attachmentView) : []) });
-  }
-  // Requests to the user (questions, permissions, team changes), each with its answer or outcome. A question's answer
-  // is also the user's turn in the conversation, so it shows as their message.
-  // Held ones (filed this turn, requests.ts) are not shown yet; a withdrawn one shows with its reason, with no answer.
-  for (const i of all("SELECT inbox.*, agents.name AS agent_name FROM inbox LEFT JOIN agents ON agents.id = inbox.agent_id WHERE inbox.task_id = ? AND inbox.status != 'held'", taskId)) {
-    items.push({ key: `q${i.id}`, ts: i.created_at, type: 'question', inbox_id: i.id, request: inboxView(i) });
-    if (i.answered_at && i.status !== 'withdrawn' && (i.kind === 'question' || i.kind === 'action')) items.push({ key: `a${i.id}`, ts: i.answered_at, type: 'answer', title: i.title, status: i.status, body: i.answer, attachments: answerFiles.get(i.id) ?? [] });
-  }
-  // Questions and review requests between agents working on it (consults.ts), each as one row with its answer.
-  for (const c of all('SELECT c.*, a.name AS asker_name, m.name AS manager_name FROM consults c LEFT JOIN agents a ON a.id = c.asker_id LEFT JOIN agents m ON m.id = c.manager_id WHERE c.task_id = ?', taskId)) {
-    items.push({
-      key: `c${c.id}`, ts: c.created_at, type: 'consult', kind: c.kind, asker: c.asker_name ?? 'An agent', manager: c.manager_name ?? 'its manager',
-      question: c.question, status: c.status, answer: c.answer, verdict: c.verdict, answered_at: c.answered_at,
-    });
-  }
-  for (const p of all('SELECT * FROM previews WHERE task_id = ?', taskId)) {
-    items.push({ key: `p${p.id}`, ts: p.created_at, type: 'preview', preview: previewRow(p) });
-  }
-  for (const j of all('SELECT journal.*, agents.name AS agent_name FROM journal LEFT JOIN agents ON agents.id = journal.agent_id WHERE journal.task_id = ?', taskId)) {
-    items.push({ key: `j${j.id}`, ts: j.ts, type: 'journal', kind: j.kind, title: j.title, body: j.body, name: j.agent_name ?? 'You' });
-  }
-  return items.sort((a, b) => a.ts - b.ts || a.key.localeCompare(b.key));
+  return buildItems(taskId, new Map(SOURCES.map((s) => [s.prefix, sourceRows(s, taskId)])));
 }
 
-export function taskDetail(taskId: string) {
+/** How many items a task's whole timeline has, from counts (one per source). */
+export function timelineTotal(taskId: string): number {
+  return SOURCES.reduce((n, s) => n + Number(get(`SELECT COUNT(*) AS n FROM ${s.from} WHERE ${s.where}`, taskId)?.n ?? 0), 0);
+}
+
+/** An item with its long text cut to ITEM_TEXT_MAX, marked `truncated`, with `full`: where the whole item is. */
+export function clipItem(taskId: string, i: Row): Row {
+  const long = ['body', 'question', 'answer'].filter((f) => typeof i[f] === 'string' && i[f].length > ITEM_TEXT_MAX);
+  if (!long.length) return i;
+  const out: Row = { ...i, truncated: true, full: `/api/tasks/${taskId}/item/${encodeURIComponent(i.key)}` };
+  for (const f of long) out[f] = i[f].slice(0, ITEM_TEXT_MAX);
+  return out;
+}
+
+/**
+ * A page of a task's timeline, oldest first: the newest `limit` items before `before` (or the newest of all), long
+ * texts clipped. `cursor` is the oldest returned item's place, or null when nothing older exists; `total` counts all.
+ * Cursors are places, not offsets, so items added while the user pages never shift the older pages.
+ */
+export function timelinePage(taskId: string, before: ThreadCursor | null = null, limit = THREAD_PAGE): { items: Row[]; cursor: ThreadCursor | null; total: number } {
+  limit = Math.max(1, Math.min(200, Math.floor(limit) || THREAD_PAGE));
+  const page = pageRows(SOURCES, taskId, before, limit);
+  return { items: buildItems(taskId, page.rows).map((i) => clipItem(taskId, i)), cursor: page.cursor, total: timelineTotal(taskId) };
+}
+
+/** The rows of a page of the given sources, by source, and the cursor past its oldest (null when nothing is older). */
+function pageRows(sources: Source[], taskId: string, before: ThreadCursor | null, limit: number): { rows: Map<string, Row[]>; cursor: ThreadCursor | null; newest: ThreadCursor | null } {
+  // One more than a page from each source, to know whether anything older is left.
+  const merged = sources.flatMap((s) => sourceRows(s, taskId, { before, limit: limit + 1 }).map((r) => ({ prefix: s.prefix, r, ts: Number(r[s.col]), key: `${s.prefix}${r.id}` })));
+  merged.sort(byPlace);
+  const keep = merged.slice(-limit);
+  const place = (k: (typeof keep)[number] | undefined) => (k ? { ts: k.ts, key: k.key } : null);
+  return {
+    rows: new Map(sources.map((s) => [s.prefix, keep.filter((k) => k.prefix === s.prefix).map((k) => k.r)])),
+    cursor: merged.length > limit ? place(keep[0]) : null,
+    newest: place(keep[keep.length - 1]),
+  };
+}
+
+/** One whole item of a task's timeline by its key ("m12", "q<request id>"), or null. */
+export function timelineItem(taskId: string, key: string): Row | null {
+  const s = SOURCES.find((x) => x.prefix === key.charAt(0));
+  if (!s || key.length < 2) return null;
+  const rows = sourceRows(s, taskId, { id: key.slice(1) });
+  return rows.length ? (buildItems(taskId, new Map([[s.prefix, rows]])).find((i) => i.key === key) ?? null) : null;
+}
+
+/** A cursor as text for a URL ("<ts>.<key>"), and back; null when absent or malformed. */
+export const cursorText = (c: ThreadCursor | null) => (c ? `${c.ts}.${c.key}` : null);
+export function parseCursor(v: unknown): ThreadCursor | null {
+  const m = typeof v === 'string' ? /^(-?\d+)\.(.+)$/.exec(v) : null;
+  return m ? { ts: Number(m[1]), key: m[2] } : null;
+}
+
+/**
+ * The newest notable changes of a whole timeline since `since`, without reading all of it: pages newest first until
+ * `limit` are found or the items are older than `since`. A review's change is when it was answered, not asked, so
+ * consults (few per task) are read whole.
+ */
+export function recentTaskChanges(taskId: string, since = 0, limit = 6): Change[] {
+  const consults = SOURCES.find((s) => s.prefix === 'c')!;
+  const found = recentChanges(buildItems(taskId, new Map([['c', sourceRows(consults, taskId)]])), since, limit);
+  const rest = SOURCES.filter((s) => s !== consults);
+  let before: ThreadCursor | null = null;
+  let others = 0;
+  for (;;) {
+    const { rows, cursor } = pageRows(rest, taskId, before, THREAD_PAGE);
+    const page = buildItems(taskId, rows);
+    const got = recentChanges(page, since, limit);
+    found.push(...got);
+    others += got.length;
+    if (!cursor || !page.length || others >= limit || page[0].ts < since) break;
+    before = cursor;
+  }
+  return found.sort((a, b) => b.ts - a.ts).slice(0, limit);
+}
+
+/**
+ * A task as its page shows it. `timeline` is the newest page of its history (`limit` items, THREAD_PAGE by default),
+ * with `timeline_total` (all its items) and `timeline_cursor` (the place before which GET /api/tasks/:id/timeline reads
+ * older ones; null when there are none). `changes` is over the whole history. `version` changes whenever the history
+ * or the task row does.
+ */
+export function taskDetail(taskId: string, limit = THREAD_PAGE) {
   let t = getTask(taskId);
   if (!t) return null;
   // A task merged into another (merge.ts): its link opens the kept task, where its history shows folded.
@@ -496,8 +652,25 @@ export function taskDetail(taskId: string) {
         // Tasks merged into this one: each one's whole history, as a folded part of this one's.
         all('SELECT * FROM tasks WHERE merged_into = ? ORDER BY created_at', t.id).map((m) => ({ id: m.id, title: m.title, kind: m.kind, state: m.state, timeline: taskTimeline(m.id), merged: true })),
       );
-  const timeline = taskTimeline(t.id);
-  return { task: taskView(t), agents, proposal: proposalView(t.id), review: reviewView(t.id), timeline, origins, changes: recentChanges(timeline, t.became_task_at ?? 0) };
+  const page = timelinePage(t.id, null, limit);
+  return {
+    task: taskView(t), agents, proposal: proposalView(t.id), review: reviewView(t.id),
+    timeline: page.items, timeline_total: page.total, timeline_cursor: cursorText(page.cursor),
+    version: timelineVersion(t, page.total),
+    origins: origins.map((o) => ({ ...o, timeline: o.timeline.map((i: Row) => clipItem(o.id, i)) })),
+    changes: recentTaskChanges(t.id, t.became_task_at ?? 0), discoveries: taskDiscoveries(t.id),
+    // An open discussion whose director proposed a conclusion anywhere in its thread (its Conclude in the header).
+    conclusion_proposed: t.kind === 'discussion' && t.state === 'open' && !!get('SELECT 1 AS x FROM task_messages WHERE task_id = ? AND conclude = 1 LIMIT 1', t.id),
+  };
+}
+
+/**
+ * A thread's version, the same on every page of it: its newest item, its count and the task row's last change
+ * ("<key>@<ts>.<total>.<updated_at>"). `t`: the task row; `total`: timelineTotal.
+ */
+export function timelineVersion(t: Row, total: number): string {
+  const top = pageRows(SOURCES, t.id, null, 1).newest;
+  return `${top ? `${top.key}@${top.ts}` : '-'}.${total}.${t.updated_at}`;
 }
 
 /** One line in a task's "What changed": `key` is the history entry it jumps to. */
@@ -571,7 +744,7 @@ const CLOSED_STATES = ['done', 'dropped'];
  * that need action; `all` adds closed ones, one line each. Paged (TASKS_PAGE a page), so it stays short however
  * long the project's history is.
  */
-export function renderTasks(projectId: string, opts: { all?: boolean; page?: number; state?: string[]; driver?: string } = {}): string {
+export function renderTasks(projectId: string, opts: { all?: boolean; page?: number; state?: string[]; driver?: string; waits?: Map<string, { line: string }> } = {}): string {
   const every = listTasks(projectId);
   const states = opts.state?.length ? opts.state : null;
   // Naming done or dropped in `state` lists them without `all`.
@@ -597,11 +770,13 @@ export function renderTasks(projectId: string, opts: { all?: boolean; page?: num
     if (timing) bits.push(`   timing: ${timing}`);
     if (t.origin === 'away') bits.push(`   found while the user was away: ${t.origin_note}`);
     if (t.driver) bits.push(`   driver: ${t.driver.name} (${t.driver.status})`);
+    const wait = opts.waits?.get(t.id);
+    if (wait) bits.push(`   waits: ${wait.line}`);
     if (t.doc) bits.push(`   implements: ${t.doc.title} [[${t.doc.id}]]`);
     if (t.report_count) bits.push(`   from ${t.report_count} report(s)`);
-    if (t.risky === 1) bits.push('   marked for review: request_review before it lands');
     if (t.status_summary) bits.push(`   status: ${t.status_summary.replace(/\s+/g, ' ').slice(0, 200)}`);
-    if (t.awaiting_review) bits.push(`   ${t.review_agent} finished it; awaiting your review: settle it (done with a status summary, or send it back)`);
+    if (t.awaiting_review) bits.push(`   ${t.review_agent} finished it and it is still Active: settle it (done with a status summary, or send it back)`);
+    else if (t.stuck_since) bits.push(`   stuck: its agent is mid-turn and silent since ${clockText(t.stuck_since)}, still after Helm poked it`);
     else if (t.stalled) bits.push('   stalled: nobody is working on it');
     if (t.needs_response) bits.push(`   needs response: ${t.needs_response} open request(s) to the user`);
     const proposal = renderProposal(t.id);
@@ -615,9 +790,3 @@ export function renderTasks(projectId: string, opts: { all?: boolean; page?: num
   return lines.join('\n') + (notes.length ? `\n\n${notes.join(' ')}` : '');
 }
 
-/** How many of a project's tasks say they need the user with nothing filed (see unfiledNeed). */
-export function unfiledNeedsCount(projectId: string): number {
-  return all("SELECT * FROM tasks WHERE project_id = ? AND kind = 'task' AND state IN ('active', 'waiting', 'paused')", projectId).filter(
-    (t) => unfiledNeed(t, Number(get("SELECT COUNT(*) AS n FROM inbox WHERE task_id = ? AND status = 'open'", t.id)?.n ?? 0)).waiting_on_user_without_request,
-  ).length;
-}

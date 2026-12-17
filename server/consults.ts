@@ -4,8 +4,8 @@ import { getAgent, touchProject } from './store.ts';
 import { getTask, taskRef } from './tasks.ts';
 
 /**
- * Consults: a question (ask_manager) or a review request (request_review) from an
- * agent to the agent that spawned it. The manager gets it as a tagged message and
+ * Consults: a question (ask_manager) from an agent to the agent that spawned it. (Review requests, kind 'review',
+ * were retired: nothing is reviewed before it lands; their rows stay for history.) The manager gets it as a tagged message and
  * answers with message_agent (reply_to); the answer goes back to the asker as a
  * message. Both sit in the consults table so the pair shows in the task's thread
  * and the team view can show who is waiting on whom. They never become requests to
@@ -13,24 +13,11 @@ import { getTask, taskRef } from './tasks.ts';
  * agent that started it with quick_job, which need not be a manager: it answers with answer_helper.
  */
 
-export type Verdict = 'accepted' | 'changes_needed';
-export const VERDICTS: Verdict[] = ['accepted', 'changes_needed'];
-const VERDICT_TEXT: Record<Verdict, string> = { accepted: 'accepted', changes_needed: 'changes needed' };
-
 export type QuestionInput = {
   question: string;
   options?: { label: string; detail?: string }[];
   recommendation?: string;
   blocking?: boolean;
-};
-
-export type ReviewInput = {
-  summary: string;
-  where: string;
-  how_to_run?: string;
-  verified: string;
-  not_verified?: string;
-  doubts?: string;
 };
 
 /** Attribute values come from agent and task names; keep them from closing the tag. */
@@ -58,28 +45,12 @@ export function questionBody(q: QuestionInput): string {
   return parts.join('\n\n');
 }
 
-export function reviewBody(r: ReviewInput): string {
-  return [
-    `What changed: ${r.summary.trim()}`,
-    `Where: ${r.where.trim()}`,
-    r.how_to_run && `How to run it: ${r.how_to_run.trim()}`,
-    `Verified: ${r.verified.trim()}`,
-    r.not_verified && `Not verified: ${r.not_verified.trim()}`,
-    r.doubts && `Doubts: ${r.doubts.trim()}`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-}
-
-/**
- * Record a consult and build the message for the manager. A review always counts
- * as blocking: the asker is told to end its turn unless it has independent work.
- */
-export function fileConsult(asker: Row, manager: Row, taskId: string | null, input: { kind: 'question'; q: QuestionInput } | { kind: 'review'; r: ReviewInput }): { consult: Row; message: string } {
+/** Record a question and build the message for the manager. */
+export function fileConsult(asker: Row, manager: Row, taskId: string | null, input: { kind: 'question'; q: QuestionInput }): { consult: Row; message: string } {
   const id = newId('cq');
-  const blocking = input.kind === 'review' ? true : !!input.q.blocking;
-  const question = input.kind === 'question' ? questionBody(input.q) : reviewBody(input.r);
-  const detail = { ...(input.kind === 'question' ? input.q : input.r), prevStatus: asker.status_line ?? '' };
+  const blocking = !!input.q.blocking;
+  const question = questionBody(input.q);
+  const detail = { ...input.q, prevStatus: asker.status_line ?? '' };
   run(
     'INSERT INTO consults (id, project_id, asker_id, manager_id, task_id, kind, question, detail, blocking, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
     id, asker.project_id, asker.id, manager.id, taskId, input.kind, question, JSON.stringify(detail), blocking ? 1 : 0, now(),
@@ -88,15 +59,13 @@ export function fileConsult(asker: Row, manager: Row, taskId: string | null, inp
   touchProject(asker.project_id);
 
   const task = taskId ? getTask(taskId) : undefined;
-  const tag = input.kind === 'review' ? 'review-request' : 'agent-question';
+  const tag = 'agent-question';
   const attrs = `from="${attr(asker.name)}" id="${asker.id}" ref="${id}"${blocking ? ' blocking="true"' : ''}${task ? ` task="${task.id}"` : ''}`;
   const about = task ? `It is about ${taskRef(task)}.\n\n` : '';
   // A quick helper (quick_job) may report to an agent that has no message_agent: answer_helper is the way back.
-  const how = asker.quick && input.kind === 'question'
+  const how = asker.quick
     ? `Answer with answer_helper (ref "${id}"): decide, and say why.${blocking ? ' They have stopped until you answer.' : ' They are carrying on meanwhile.'}`
-    : input.kind === 'review'
-      ? `Review it yourself, then answer with message_agent (agent "${asker.id}", reply_to "${id}", verdict "accepted" or "changes_needed"), giving the specifics of what must change.`
-      : `Answer with message_agent (agent "${asker.id}", reply_to "${id}"): decide, and say why.${blocking ? ' They have stopped until you answer.' : ' They are carrying on with other work meanwhile.'}`;
+    : `Answer with message_agent (agent "${asker.id}", reply_to "${id}"): decide, and say why.${blocking ? ' They have stopped until you answer.' : ' They are carrying on with other work meanwhile.'}`;
   return { consult: get('SELECT * FROM consults WHERE id = ?', id)!, message: `<${tag} ${attrs}>\n${about}${question}\n\n${how}\n</${tag}>` };
 }
 
@@ -114,8 +83,8 @@ export function hasOpenBlockingConsult(askerId: string): boolean {
 }
 
 /** Record the manager's answer and build the message for the asker. */
-export function answerConsult(c: Row, manager: Row, text: string, verdict: Verdict | undefined): string {
-  run("UPDATE consults SET status = 'answered', answer = ?, verdict = ?, answered_at = ? WHERE id = ?", text, verdict ?? null, now(), c.id);
+export function answerConsult(c: Row, manager: Row, text: string): string {
+  run("UPDATE consults SET status = 'answered', answer = ?, answered_at = ? WHERE id = ?", text, now(), c.id);
   const asker = getAgent(c.asker_id);
   // Put back the status the asker had before it started waiting, unless it has moved on since.
   if (asker && asker.status_line === waitingLine(c.kind, manager)) {
@@ -123,9 +92,7 @@ export function answerConsult(c: Row, manager: Row, text: string, verdict: Verdi
     run('UPDATE agents SET status_line = ?, updated_at = ? WHERE id = ?', prev, now(), asker.id);
   }
   touchProject(c.project_id);
-  const v = verdict ? ` verdict="${verdict}"` : '';
-  const lead = c.kind === 'review' ? `Review ${verdict ? VERDICT_TEXT[verdict] : 'answered'}.\n\n` : '';
-  return `<manager-answer from="${attr(manager.name)}" ref="${c.id}" kind="${c.kind}"${v}>\n${lead}${text}\n</manager-answer>`;
+  return `<manager-answer from="${attr(manager.name)}" ref="${c.id}" kind="${c.kind}">\n${text}\n</manager-answer>`;
 }
 
 /** The asker was closed: nothing will read the answer. */

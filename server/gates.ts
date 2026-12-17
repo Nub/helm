@@ -84,6 +84,9 @@ function commandsRun(t: Row, agents: string[]): string[] {
   });
 }
 
+/** Shell commands run on a task so far by its agents (the caller, its driver, their subagents). */
+export const taskCommands = (t: Row, callerId: string): string[] => commandsRun(t, taskAgents(t, callerId));
+
 const hasPreview = (t: Row) => !!get('SELECT 1 AS x FROM previews WHERE task_id = ? LIMIT 1', t.id);
 
 /** Whether the task changes the web app: its touches, else the paths its text names, include web/src. */
@@ -121,7 +124,7 @@ export function finishGate(t: Row, callerId: string, opts: { unmet?: Unmet[]; no
     const explained = (opts.unmet ?? []).filter((u) => u.why?.trim()).map((u) => u.item);
     const open = items.map((text, i) => ({ n: i + 1, text })).filter((x) => !ticks.includes(x.n) && !explained.includes(x.n));
     if (open.length) {
-      todo.push(`"Done when" items not ticked: ${open.map((x) => `${x.n}. ${x.text.slice(0, 80)}`).join('; ')}. Tick the met ones (report_status done_when, all met numbers), and pass unmet [{ item, why }] for the rest.`);
+      todo.push(`"Done when" items not ticked: ${open.map((x) => `${x.n}. ${x.text.slice(0, 80)}`).join('; ')}. Pass met [numbers] on complete_task (it ticks them and finishes in one call), and unmet [{ item, why }] for the rest.`);
     }
   }
   // Errors got past in this task, not written down.
@@ -141,10 +144,10 @@ export function finishGate(t: Row, callerId: string, opts: { unmet?: Unmet[]; no
   return `Not completed yet. Before you finish:\n${todo.map((x, i) => `${i + 1}. ${x}`).join('\n')}`;
 }
 
-/** Why a task may not be Scheduled without a touches list, or null. */
+/** Why a task may not be Scheduled or Active without a touches list, or null. */
 export function touchesGate(touches: string[] | undefined): string | null {
   if (touches?.some((p) => p.trim())) return null;
-  return 'A Scheduled task lists what it touches: pass touches, the files or globs it will change (e.g. ["server/tools.ts", "web/src/home.tsx"]). The builder runs tasks side by side only when their lists do not overlap. Nothing was changed.';
+  return 'A Scheduled or Active task lists what it touches: pass touches, the files or globs it will change (e.g. ["server/tools.ts", "web/src/home.tsx"]). Helm starts a builder for it and runs tasks side by side only when their lists do not overlap; one with none waits until no builder runs. Nothing was changed.';
 }
 
 const RELATED_REF = /\[\[(task|disc|kn)_[0-9a-z]+\]\]|related past work|none found/i;
@@ -153,9 +156,9 @@ const RELATED_REF = /\[\[(task|disc|kn)_[0-9a-z]+\]\]|related past work|none fou
  * Why the director's new task (outside a quick fix) must name related past work, or null: when Helm finds related
  * tasks or decisions, the description references at least one ([[id]]), says "Related past work", or "none found".
  */
-export function relatedGate(projectId: string, title: string, description: string): string | null {
+export function relatedGate(projectId: string, title: string, description: string, qvec?: Float32Array | null): string | null {
   if (RELATED_REF.test(description) || !relatedOn(projectId)) return null;
-  const lines = relatedLines({ id: '', project_id: projectId, title, description, kind: 'task' });
+  const lines = relatedLines({ id: '', project_id: projectId, title, description, kind: 'task' }, qvec);
   if (!lines.length) return null;
   return `Name related past work in the description: Helm finds\n${lines.join('\n')}\nReference what applies ([[id]], or a knowledge note [[kn_…]]) and what it means for this task, or write "Related past work: none found" if none applies. Nothing was created.`;
 }
@@ -177,3 +180,25 @@ export function recordCheckNotRun(t: Row, why: string | undefined) {
 export const NO_NOTE_ARG = z.string().max(300).optional().describe('Only when Helm lists errors you got past: one line on why they need no knowledge note');
 export const FINISH_GATES =
   'Helm refuses it until the task\'s check has run (a command it names, run on this task; a preview when it asks for screenshots), (or check_not_run with why), every "Done when" item is ticked or passed in unmet with why, a UI task (web/src) has a preview, and errors you got past are recorded with note_knowledge (or no_note_why).';
+
+/**
+ * complete_task's refusal: everything still missing from every gate (finishGate, the Spec decisions, the project's
+ * rules, the dashboard tiles, the knowledge ask, running subagents) as one numbered list, so the first refusal names it
+ * all instead of one gate per call. Each part may be a gate's own "Not completed yet…" text, a numbered list or not.
+ */
+export function finishRefusal(parts: (string | null | undefined)[]): string | null {
+  const items = parts.flatMap((p) =>
+    !p?.trim()
+      ? []
+      : p
+          .replace(/^Not completed yet(\.|:)?\s*(Before you finish:?\s*)?/, '')
+          .split(/\n(?=\d+\. )/)
+          .map((x) => x.replace(/^\d+\.\s*/, '').trim())
+          .filter(Boolean),
+  );
+  if (!items.length) return null;
+  // One gate alone keeps its own wording.
+  const given = parts.filter((p) => p?.trim());
+  if (given.length === 1) return /^Not completed yet/.test(given[0]!) ? given[0]! : `Not completed yet. ${given[0]}`;
+  return `Not completed yet. Before you finish:\n${items.map((x, i) => `${i + 1}. ${x[0].toUpperCase()}${x.slice(1)}`).join('\n')}`;
+}

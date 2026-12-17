@@ -2,8 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Clamp, Composer, Markdown, clock , PlainRefs } from './ui';
 import { shortWhen } from './time';
+import { onViewport, visibleBand } from './keyboard';
 import { AttachmentList } from './attachments';
 import type { Attachment } from './api';
+import type { Earlier } from './threadpages';
 
 /**
  * A conversation between the user and an agent, as shown in the Overview's
@@ -35,6 +37,7 @@ export function Thread({
   composer = true,
   dock,
   second,
+  earlier,
 }: {
   label: string;
   head: ReactNode;
@@ -63,6 +66,8 @@ export function Thread({
   second?: { label: string; onSend: (text: string, attachments: string[]) => Promise<unknown>; empty?: boolean };
   /** A composer of the caller's own in place of the standard one (the chat sheet's), given the thread's send. */
   dock?: (send: (text: string, attachments: string[]) => Promise<unknown>) => ReactNode;
+  /** Older items to load (threadpages.ts): an "Earlier" button above the first line, and near the top of a scrolling thread. */
+  earlier?: Earlier | null;
 }) {
   const [pending, setPending] = useState<{ text: string; seen: number; files: number } | null>(null);
   const [behind, setBehind] = useState(false);
@@ -101,9 +106,40 @@ export function Thread({
     } else el.scrollTop = el.scrollHeight;
   }, [loaded, lastKey, busy, !!waiting, !!pending]);
 
+  // Earlier: older lines go in above without moving what is on screen. The first line in view is the anchor: where it
+  // was before, and once the page has come in, whatever scrolls (the thread's own box, or the page) moves by how far it
+  // went. (Older lines may go in below other blocks, a task's discussion era, so the anchor is not simply the first line.)
+  const anchor = useRef<{ key: string; top: number } | null>(null);
+  const ownScroll = () => {
+    const el = box.current;
+    return !!el && el.scrollHeight > el.clientHeight + 1 && /(auto|scroll)/.test(getComputedStyle(el).overflowY);
+  };
+  const loadEarlier = () => {
+    const el = box.current;
+    if (!earlier || earlier.loading || !el) return;
+    const viewTop = ownScroll() ? el.getBoundingClientRect().top : 0;
+    const first = [...el.querySelectorAll<HTMLElement>('[data-key]')].find((n) => n.getBoundingClientRect().bottom > viewTop);
+    anchor.current = first ? { key: first.dataset.key!, top: first.getBoundingClientRect().top } : null;
+    void earlier.load();
+  };
+  const earlierLoading = !!earlier?.loading;
+  useLayoutEffect(() => {
+    const a = anchor.current;
+    const el = box.current;
+    if (!a || !el || earlierLoading) return;
+    anchor.current = null;
+    const now = el.querySelector<HTMLElement>(`[data-key="${CSS.escape(a.key)}"]`);
+    const delta = now ? now.getBoundingClientRect().top - a.top : 0;
+    if (!delta) return;
+    if (ownScroll()) el.scrollTop += delta;
+    else window.scrollBy(0, delta);
+  }, [lines, earlierLoading]);
+
   const onScroll = () => {
     const el = box.current;
     if (!el) return;
+    // A thread scrolling in its own box loads older lines as the reader nears its top; where the page scrolls, Earlier does.
+    if (earlier && !earlier.loading && !earlier.error && el.scrollTop < 300 && ownScroll()) loadEarlier();
     const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     // A reader scrolled up into history is not dragged back down by new output.
     pinned.current = atEnd || (last?.type === 'reply' && !!newestReply.current && el.scrollTop >= newestReply.current.offsetTop - 40);
@@ -118,8 +154,7 @@ export function Thread({
       const j = jump.current;
       if (!w || !j) return;
       const r = w.getBoundingClientRect();
-      const vv = window.visualViewport;
-      let limit = vv ? vv.offsetTop + vv.height : innerHeight;
+      let limit = visibleBand().bottom;
       if (!w.closest('.sheet')) {
         for (const el of document.querySelectorAll<HTMLElement>('.chat-dock, .tabs')) {
           if (getComputedStyle(el).position !== 'fixed') continue;
@@ -131,17 +166,7 @@ export function Thread({
       j.style.setProperty('--lift', `${Math.round(lift)}px`);
     };
     place();
-    const vv = window.visualViewport;
-    addEventListener('scroll', place, { passive: true });
-    addEventListener('resize', place);
-    vv?.addEventListener('resize', place);
-    vv?.addEventListener('scroll', place);
-    return () => {
-      removeEventListener('scroll', place);
-      removeEventListener('resize', place);
-      vv?.removeEventListener('resize', place);
-      vv?.removeEventListener('scroll', place);
-    };
+    return onViewport(place);
   }, [behind]);
   const toEnd = () => {
     pinned.current = true;
@@ -170,6 +195,14 @@ export function Thread({
       <div className="convo-body" ref={body}>
         <div className="convo-thread" ref={box} onScroll={onScroll}>
           {!loaded && <div className="loading">Loading…</div>}
+          {earlier && (
+            <div className="convo-earlier">
+              <button type="button" className="btn small quiet" disabled={earlier.loading} onClick={loadEarlier}>
+                {earlier.loading ? 'Loading earlier…' : earlier.more > 0 ? `Earlier (${earlier.more} more)` : 'Earlier'}
+              </button>
+              {earlier.error && <span className="error-text small"> {earlier.error}</span>}
+            </div>
+          )}
           {top}
           {isEmpty && empty}
           {lines.map((l) => {

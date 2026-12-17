@@ -29,7 +29,11 @@ export function InboxCard({ item, agentName, hidePreviews = false, context = tru
   const draftKey = `request:${item.id}`;
   const [text, setText] = useStoredText(draftKey);
   const [all, setAll] = useState(true);
-  const { busy, error, run } = useAction();
+  const { busy: running, error, run } = useAction();
+  // Answered from this card: it leaves a list at once (optimistic), in a thread it shows handled until the refetch; an
+  // error brings it back with the message.
+  const [sent, setSent] = useState(false);
+  const busy = running || sent;
   // No agent: Helm itself asked (a watch's command to approve, an update, a release).
   const who = agentName ?? item.agent_name ?? (item.agent_id ? 'An agent' : 'Helm');
   // Waiting on the director or the independent check: still answerable by the user, first answer wins.
@@ -41,12 +45,17 @@ export function InboxCard({ item, agentName, hidePreviews = false, context = tru
   const draft = useAttachDraft(question ? item.project_id : undefined, `request:${item.id}`, draftKey);
   const [over, setOver] = useState(false);
   const files = draft.ready.map((a) => a.id);
-  const answer = (body: { choice?: string; text?: string; dismiss?: boolean; all?: boolean; perform?: boolean }) =>
-    run(async () => {
+  const answer = (body: { choice?: string; text?: string; dismiss?: boolean; all?: boolean; perform?: boolean }) => {
+    setSent(true);
+    return run(async () => {
       await answerRequest(item.id, files.length && !body.dismiss ? { ...body, attachments: files } : body);
       draft.clear();
       onAnswered?.(body.dismiss ? 'Dismissed' : `Answered “${body.choice ?? (body.perform ? actOf(item)?.button : null) ?? 'Done'}”`);
+    }).then((ok) => {
+      if (!ok) setSent(false);
+      return ok;
     });
+  };
   // Where it belongs: its task or discussion, else the agent that asked (a request on no task), else the project.
   const thread = item.task_id ? href('p', item.project_id, item.task_kind === 'discussion' ? 'discussions' : 'tasks', item.task_id) : null;
   // Open (top right, beside Share) and Ask (the bottom row, before Dismiss): the same on every card; a card shown in its
@@ -69,9 +78,10 @@ export function InboxCard({ item, agentName, hidePreviews = false, context = tru
   const showBox = !wants || inWords || draft.items.length > 0 || !!text || !!choice;
   const cards = item.payload.spec_cards ?? [];
   const cardsOpen = open ? item.payload.spec_open ?? 0 : 0;
+  if (sent && context && open) return null;
 
   return (
-    <article className={`card inbox-card ${open ? '' : 'handled'} ${open && item.blocking ? 'blocking' : ''}`} data-kctx={`request:${item.id}`}>
+    <article className={`card inbox-card ${open && !sent ? '' : 'handled'} ${open && item.blocking ? 'blocking' : ''}`} data-kctx={`request:${item.id}`}>
       <ShareButton route={thread ?? href('home', 'needs')} title={item.task_title ?? 'Request'} className="card-share" />
       {open && openTo && (
         <a className="icon-btn share card-open" href={openTo} aria-label="Open" title="Open">

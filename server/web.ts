@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, sep } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -37,7 +38,23 @@ const TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-type Entry = { key: string; body: Buffer; etag: string };
+type Entry = { key: string; body: Buffer; etag: string; br?: Buffer; gzip?: Buffer };
+
+/** Text files are sent compressed when the browser accepts it, each encoding made once per file and kept with it. */
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.map', '.webmanifest', '.svg', '.txt']);
+
+function encoded(entry: Entry, rel: string, accept: string): { encoding: string; body: Buffer } | null {
+  if (!COMPRESSIBLE.has(extname(rel).toLowerCase()) || entry.body.length < 1024) return null;
+  if (/\bbr\b/.test(accept)) {
+    entry.br ??= brotliCompressSync(entry.body, { params: { [constants.BROTLI_PARAM_QUALITY]: 9, [constants.BROTLI_PARAM_SIZE_HINT]: entry.body.length } });
+    return { encoding: 'br', body: entry.br };
+  }
+  if (/\bgzip\b/.test(accept)) {
+    entry.gzip ??= gzipSync(entry.body, { level: 9 });
+    return { encoding: 'gzip', body: entry.gzip };
+  }
+  return null;
+}
 
 export function registerWeb(app: FastifyInstance, root: string) {
   // Keyed by path; revalidated against the file's identity so a rebuild during development is picked up without a
@@ -69,13 +86,16 @@ export function registerWeb(app: FastifyInstance, root: string) {
     reply.header('cache-control', cacheControl).header('etag', entry.etag).header('x-content-type-options', 'nosniff');
     const match = req.headers['if-none-match'];
     if (match && match.split(',').some((t) => t.trim().replace(/^W\//, '') === entry.etag)) return reply.code(304).send();
-    return reply.type(TYPES[extname(rel).toLowerCase()] ?? 'application/octet-stream').send(entry.body);
+    reply.type(TYPES[extname(rel).toLowerCase()] ?? 'application/octet-stream');
+    const z = encoded(entry, rel, String(req.headers['accept-encoding'] ?? ''));
+    if (!z) return reply.send(entry.body);
+    return reply.header('vary', 'accept-encoding').header('content-encoding', z.encoding).send(z.body);
   }
 
   app.get('/*', async (req, reply) => {
     const path = req.url.split('?')[0];
     // /dl/ is the release download links' (dllinks.ts): anything there that is not a link is a plain 404, never the app.
-    if (path.startsWith('/api/') || path.startsWith('/artifacts/') || path === '/dl' || path.startsWith('/dl/')) return reply.callNotFound();
+    if (path.startsWith('/api/') || path.startsWith('/artifacts/') || path === '/dl' || path.startsWith('/dl/') || path.startsWith('/sites/') || path.startsWith('/site-files/') || path.startsWith('/hostdata/')) return reply.callNotFound();
     let rel: string;
     try {
       rel = normalize(decodeURIComponent(path)).replace(/^[/\\]+/, '');

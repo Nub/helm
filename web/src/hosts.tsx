@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { ApiError, api, useLive } from './api';
-import type { Host, HostClaim, HostUsed, HostWorkspace, ProjectState } from './api';
+import type { Host, HostClaim, HostQueued, HostResource, HostUsed, HostWorkspace, ProjectState } from './api';
 import { Clamp, Empty, Icon, Progress, Sheet, Tag, href, useAction, PageHeader } from './ui';
 import { Menu } from './tasks';
 import { fullDateTime } from './time';
+import { JobRunning } from './jobs';
 
 type HostsData = { hosts: Host[]; projects: { id: string; name: string }[]; workspaces?: HostWorkspace[] };
 
@@ -75,7 +76,75 @@ function Meters({ h }: { h: Host }) {
   );
 }
 
-function ClaimRow({ c, showProject = true }: { c: HostClaim; showProject?: boolean }) {
+const ordinal = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')}`;
+/** "22 min left", "1 h 5 min left": what is left of a lease. */
+function leaseLeft(ts: number): string {
+  const m = Math.max(0, Math.round((ts - Date.now()) / 60000));
+  return m < 60 ? `${m} min left` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''} left`;
+}
+
+/** Who: the agent, its project and the task it works for, each a link. */
+function Who({ agentId, agentName, projectId, projectName, taskId, taskTitle, showProject = true }: { agentId: string; agentName: string; projectId: string; projectName: string; taskId?: string | null; taskTitle?: string | null; showProject?: boolean }) {
+  return (
+    <>
+      <a href={href('p', projectId, 'agents', agentId)}>
+        <strong>{agentName}</strong>
+      </a>
+      {showProject && (
+        <>
+          {' '}
+          <span className="muted">in</span> <a href={href('p', projectId, 'overview')}>{projectName}</a>
+        </>
+      )}
+      {taskId && taskTitle && (
+        <>
+          {' '}
+          <span className="muted">on</span> <a href={href('p', projectId, 'tasks', taskId)}>{taskTitle}</a>
+        </>
+      )}
+    </>
+  );
+}
+
+/** Who waits for a resource, in order: one line each, their place, what for and since when. */
+function QueueRows({ r }: { r: HostResource }) {
+  return (
+    <>
+      {r.queue.map((q: HostQueued, i) => (
+        <li key={q.id} className="claim-row">
+          <span className="status-dot dot-waiting" />
+          <span className="claim-text">
+            <Who agentId={q.agent_id} agentName={q.agent_name} projectId={q.project_id} projectName={q.project_name} taskId={q.task_id} taskTitle={q.task_title} />
+            <span className="claim-activity">
+              {ordinal(i + 1)} in line for {r.label}: {q.activity}
+            </span>
+          </span>
+          <span className="mono small muted claim-time" title={`Queued since ${fullDateTime(q.asked_at)}`}>
+            {heldFor(q.asked_at)}
+          </span>
+        </li>
+      ))}
+    </>
+  );
+}
+
+function ClaimRow({ c, showProject = true, label }: { c: HostClaim; showProject?: boolean; label?: string }) {
+  if (c.resource) {
+    return (
+      <li className="claim-row">
+        <span className="status-dot dot-working" />
+        <span className="claim-text">
+          <Who agentId={c.agent_id} agentName={c.agent_name} projectId={c.project_id} projectName={c.project_name} taskId={c.task_id} taskTitle={c.task_title} showProject={showProject} />
+          <span className="claim-activity">
+            {label ?? c.resource}: {c.activity}
+          </span>
+        </span>
+        <span className="mono small muted claim-time" title={`Since ${fullDateTime(c.created_at)}${c.expires_at ? `; the lease ends ${fullDateTime(c.expires_at)} unless a job still runs` : ''}`}>
+          {c.expires_at ? leaseLeft(c.expires_at) : heldFor(c.created_at)}
+        </span>
+      </li>
+    );
+  }
   return (
     <li className="claim-row">
       <span className="status-dot dot-working" />
@@ -115,6 +184,7 @@ function Workspaces({ list }: { list: HostWorkspace[] }) {
                 {w.project ?? 'project'} · {w.state === 'active' ? 'in use' : w.slot ? 'kept' : w.state === 'failed' ? 'failed, kept a day' : w.state} · {heldFor(w.ended_at ?? w.created_at)}
                 {w.bytes != null ? ` · ${size(w.bytes)}` : ''}
               </span>
+              {w.transfer === 'ssh' && w.transfer_note && <span className="muted small one-line">Over SSH: {w.transfer_note}</span>}
             </span>
             <button
               className="btn small quiet"
@@ -128,6 +198,18 @@ function Workspaces({ list }: { list: HostWorkspace[] }) {
       </ul>
       {error && <p className="error-text small">{error}</p>}
     </>
+  );
+}
+
+/** No sccache on the host: its Rust projects build without the shared compile cache. What to add; Helm installs nothing. */
+function NoSccache({ h }: { h: Host }) {
+  const how = h.platform === 'windows' ? 'winget install Mozilla.sccache' : h.platform === 'macos' ? 'brew install sccache' : 'nix profile install nixpkgs#sccache';
+  return (
+    <div className="host-note">
+      <p className="small">
+        No <span className="mono">sccache</span> here, so {h.sccache_missing!.join(', ')} build{h.sccache_missing!.length === 1 ? 's' : ''} without the shared compile cache. To add it: <code>{how}</code> (or <code>cargo install sccache</code>){h.is_local ? ', on the PATH Helm runs with' : ', in a folder on the PATH additions'}.
+      </p>
+    </div>
   );
 }
 
@@ -172,10 +254,22 @@ function HostCard({ h, onEdit, workspaces = [] }: { h: Host; onEdit: () => void;
         </div>
       )}
 
-      {h.claims.length > 0 && (
+      {(h.sccache_missing ?? []).length > 0 && <NoSccache h={h} />}
+      {h.gpu_alert && (
+        <div className="host-problem">
+          <p>GPU in use with no lease: {h.gpu_alert}</p>
+        </div>
+      )}
+      {(h.jobs ?? []).map((j) => (
+        <JobRunning key={j.id} j={{ ...j, host_name: null }} where={[j.task_title ?? j.agent_name, j.project_name].filter(Boolean).join(' · ')} link={j.task_id && j.project_id ? href('p', j.project_id, 'tasks', j.task_id) : undefined} />
+      ))}
+      {(h.claims.length > 0 || (h.resources ?? []).some((r) => r.queue.length)) && (
         <ul className="claim-list">
           {h.claims.map((c) => (
-            <ClaimRow key={c.id} c={c} />
+            <ClaimRow key={c.id} c={c} label={(h.resources ?? []).find((r) => r.name === c.resource)?.label} />
+          ))}
+          {(h.resources ?? []).map((r) => (
+            <QueueRows key={r.name} r={r} />
           ))}
         </ul>
       )}
@@ -193,12 +287,14 @@ export function HostForm({ host, projects, projectId, onClose }: { host: Host | 
   const [purpose, setPurpose] = useState(host?.purpose ?? '');
   const [notes, setNotes] = useState(host?.notes ?? '');
   const [exclusive, setExclusive] = useState(!!host?.exclusive);
+  const [resources, setResources] = useState(host?.resources_text ?? '');
   const [workRoot, setWorkRoot] = useState(host?.work_root ?? '~/.helm-work');
   const [workEnv, setWorkEnv] = useState(host?.work_env ?? '');
   const [workSetup, setWorkSetup] = useState(host?.work_setup ?? '');
   const [workCaches, setWorkCaches] = useState(host?.work_caches ?? '');
   const [workKeep, setWorkKeep] = useState(host?.work_keep ?? '');
   const [platform, setPlatform] = useState(host?.platform ?? 'linux');
+  const [helmUrl, setHelmUrl] = useState(host?.helm_url ?? '');
   const [attached, setAttached] = useState<string[]>(host ? host.projects.map((p) => p.id) : projectId ? [projectId] : []);
   const { busy, error, run } = useAction();
   const local = !!host?.is_local;
@@ -211,12 +307,14 @@ export function HostForm({ host, projects, projectId, onClose }: { host: Host | 
         purpose,
         notes,
         exclusive,
+        // Sent only when changed: a host whose list was never set gets gpu when a sample sees one.
+        ...((host ? resources !== (host.resources_text ?? '') : resources.trim()) ? { resources } : {}),
         work_root: workRoot,
         work_env: workEnv,
         work_setup: workSetup,
         work_caches: workCaches,
         work_keep: workKeep,
-        ...(local ? {} : { ssh_target: target.trim(), port: port.trim() || null, platform }),
+        ...(local ? {} : { ssh_target: target.trim(), port: port.trim() || null, platform, helm_url: helmUrl.trim() }),
       };
       let id = host?.id;
       if (id) await api(`/api/hosts/${id}`, { method: 'PATCH', body });
@@ -286,9 +384,19 @@ export function HostForm({ host, projects, projectId, onClose }: { host: Host | 
         <label className="check">
           <input type="checkbox" checked={exclusive} onChange={(e) => setExclusive(e.target.checked)} /> One agent at a time (a single test device, a licence)
         </label>
+        <label>
+          Shared resources <span className="muted">(agents of every project queue for each)</span>
+          <input className="mono" value={resources} onChange={(e) => setResources(e.target.value)} placeholder="gpu, or gpu:2 for two slots" autoCapitalize="off" spellCheck={false} />
+        </label>
         <fieldset>
           <legend>Clean workspaces</legend>
           <p className="muted small">Each job gets a fresh folder under this root, with the project's code and no login profile: only what is set here reaches it.</p>
+          {!local && (
+            <label>
+              Helm address from this host <span className="muted">(code and outputs go over HTTP to it; SSH if it cannot be reached)</span>
+              <input className="mono" value={helmUrl} onChange={(e) => setHelmUrl(e.target.value)} placeholder={host?.helm_url_default ?? 'http://192.168.1.10:8080'} autoCapitalize="off" spellCheck={false} />
+            </label>
+          )}
           <label>
             Root on the host
             <input className="mono" value={workRoot} onChange={(e) => setWorkRoot(e.target.value)} placeholder="~/.helm-work" autoCapitalize="off" spellCheck={false} />
@@ -386,7 +494,6 @@ export function HostsPage() {
 /** Setup section: attach and detach hosts, add a new one. */
 export function ProjectHostsSetup({ s }: { s: ProjectState }) {
   const { data } = useLive<HostsData>('/api/hosts', (m) => m.type === 'hosts');
-  const [adding, setAdding] = useState(false);
   const [pick, setPick] = useState('');
   const { busy, error, run } = useAction();
   const attachedIds = new Set(s.hosts.map((h) => h.id));
@@ -397,7 +504,7 @@ export function ProjectHostsSetup({ s }: { s: ProjectState }) {
     <>
       <h2>Hosts</h2>
       <p className="small">
-        <a href={href('system', 'hosts')}>All hosts</a>
+        <a href={href('system', 'hosts')}>Add or change hosts on the System page</a>
       </p>
       <div className="card">
         <ul className="setup-hosts">
@@ -454,14 +561,9 @@ export function ProjectHostsSetup({ s }: { s: ProjectState }) {
               </button>
             </>
           )}
-          <span className="spacer" />
-          <button className="btn small" onClick={() => setAdding(true)}>
-            <Icon name="plus" size={16} /> New host
-          </button>
         </div>
         {error && <p className="error-text">{error}</p>}
       </div>
-      {adding && <HostForm host={null} projectId={pid} onClose={() => setAdding(false)} />}
     </>
   );
 }

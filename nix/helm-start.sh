@@ -3,8 +3,9 @@
 #
 #   helm-start runner   helm.service: the runner (`helm runner`), or for a build from before the split (no
 #                       lib/helm/runner.json) the whole of Helm in one process, which then serves the dashboard too
-#   helm-start web      helm-web.service: the web service (`helm web`); exits at once, successfully, when the runner's
-#                       build is from before the split, since that one serves the dashboard itself
+#   helm-start web      helm-web.service: the web service (`helm web`); exits at once with 78 (stay down: a success
+#                       to the unit, never restarted) when the runner's build is from before the split, since that one
+#                       serves the dashboard itself
 #   helm-start all      one process (services.helm.split off)
 #
 #   HELM_START_LIVE     <dataDir>/live when live update is on (links current and web), else empty
@@ -35,7 +36,7 @@ case "$part" in
   web)
     if ! split_build "$runner_build"; then
       echo "helm-start: the runner's build ($runner_build) is from before the split and serves the dashboard itself; the web service stays down" >&2
-      exit 0
+      exit 78
     fi
     # A Helm in one process already serving the port: the runner unit still runs the process from before the system
     # rebuild that switched to two units (a rebuild does not restart it, so agents keep working). Wait for the port:
@@ -54,7 +55,7 @@ case "$part" in
     if [ -n "$live" ] && [ -x "$live/web/bin/helm" ]; then web_build="$(readlink -f "$live/web")"; else web_build=$runner_build; fi
     if ! split_build "$web_build"; then
       echo "helm-start: the web build ($web_build) is from before the split; the web service stays down" >&2
-      exit 0
+      exit 78
     fi
     exec "$web_build/bin/helm" web
     ;;

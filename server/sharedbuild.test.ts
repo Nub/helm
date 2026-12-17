@@ -18,6 +18,8 @@ function project(name: string, rust: boolean) {
   if (rust) writeFileSync(join(path, 'Cargo.toml'), '[package]\nname = "x"\n');
   const id = db.newId('pr');
   db.run('INSERT INTO projects (id, name, path, structure, created_at, updated_at) VALUES (?,?,?,?,?,?)', id, name, path, '{"root":"director","roles":[]}', db.now(), db.now());
+  // The shared compile cache adds its own line when sccache is on PATH (compilecache.test.ts); not this test's subject.
+  setSetting(id, 'compile_cache', false);
   return db.get('SELECT * FROM projects WHERE id = ?', id)!;
 }
 

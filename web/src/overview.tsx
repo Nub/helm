@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import type { MouseEvent } from 'react';
-import { useLive } from './api';
-import type { Preview } from './api';
+import { crossLineText, useLive } from './api';
+import type { CrossThread, Preview } from './api';
 import { NeedsSections } from './needs';
 import { GlobalGallery } from './gallery';
 import { PreviewThumb, previewImage } from './preview';
@@ -26,7 +26,7 @@ type OverviewProject = {
   failed: { id: string; title: string; href_kind: 'task' | 'agent' | 'release' }[];
   stuck: OverviewTask[];
   preview: OverviewPreview | null;
-  xthreads?: { id: string; title: string; peer: string }[];
+  xthreads?: CrossThread[];
 };
 type OverviewPreview = { id: string; kind: string; title: string; file: string | null; content: string | null };
 const asPreview = (pid: string, p: OverviewPreview | null) => (p ? ({ ...p, project_id: pid, caption: '', created_at: 0 } as unknown as Preview) : null);
@@ -127,13 +127,13 @@ function ProjectCard({ p }: { p: OverviewProject }) {
           ))}
         </ul>
       )}
-      {/* Replies from other projects' directors not opened yet (server/crossproject.ts). */}
+      {/* Threads with other projects' directors: sent, asks, replied (server/crossproject.ts). */}
       {xthreads.length > 0 && (
         <ul className="ov-list">
           {xthreads.map((t) => (
             <li key={t.id}>
-              <a className="muted" href={href('p', p.id, 'discussions', t.id)}>
-                <Icon name="discuss" size={16} /> <span className="one-line">{t.peer} replied: {t.title}</span>
+              <a className={`muted${t.unread ? ' unread' : ''}`} href={href('p', p.id, 'discussions', t.id)}>
+                <Icon name="discuss" size={16} /> <span className="one-line">{crossLineText(t)}</span>
               </a>
             </li>
           ))}

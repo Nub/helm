@@ -2,6 +2,7 @@ import { all, get, newId, now, run, tx } from './db.ts';
 import type { Row } from './db.ts';
 import { createRequest } from './requests.ts';
 import type { RequestKind } from './requests.ts';
+import { mootTaskAct } from './reqstate.ts';
 import { rootAgent, sendToAgent } from './agents.ts';
 import { getProject, touchProject } from './store.ts';
 import { clockText } from './clock.ts';
@@ -95,11 +96,8 @@ export async function noLongerNeeded(req: Row): Promise<string | null> {
   const p = JSON.parse(req.payload || '{}');
   const act = p.act as { kind: string; target?: string } | undefined;
   if (act?.target && ['approve_task', 'start_task', 'resume_task'].includes(act.kind)) {
-    const t = get('SELECT state FROM tasks WHERE id = ?', act.target);
-    if (!t) return 'its task is gone';
-    if (act.kind === 'approve_task' && t.state !== 'planning') return 'already approved';
-    if (act.kind === 'start_task' && ['active', 'done', 'dropped'].includes(t.state)) return 'already started';
-    if (act.kind === 'resume_task' && t.state !== 'paused') return 'already resumed';
+    const moot = mootTaskAct(act.kind, get('SELECT state FROM tasks WHERE id = ?', act.target)?.state);
+    if (moot) return moot;
   }
   if (act?.kind === 'publish_release' && act.target && get('SELECT 1 AS x FROM releases WHERE id = ? AND published_at IS NOT NULL', act.target)) return 'the release is already published';
   if (act?.kind === 'update_helm' && (await helmUpToDate())) return 'Helm is already up to date';
@@ -109,7 +107,7 @@ export async function noLongerNeeded(req: Row): Promise<string | null> {
     if (w.approved_command && w.approved_command === p.key) return 'already approved';
   }
   if (p.toolbox && !get("SELECT 1 AS x FROM toolbox_items WHERE id = ? AND status IN ('proposed', 'failed')", p.toolbox)) return 'already decided';
-  if (Array.isArray(p.watchdog_stalls) && !p.watchdog_stalls.some((x: Row) => get("SELECT 1 AS x FROM task_watch w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ? AND w.stalled_at IS NOT NULL AND t.state = 'active'", x.id))) return 'no task in it is stalled any more';
+  if (Array.isArray(p.watchdog_stalls) && !p.watchdog_stalls.some((x: Row) => get("SELECT 1 AS x FROM task_watch w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ? AND (w.stalled_at IS NOT NULL OR w.stuck_at IS NOT NULL) AND t.state = 'active'", x.id))) return 'no task in it is stalled or stuck any more';
   if (p.progress_pause && get("SELECT 1 AS x FROM tasks WHERE id = ? AND state != 'paused'", p.progress_pause)) return 'its task is no longer paused';
   return null;
 }

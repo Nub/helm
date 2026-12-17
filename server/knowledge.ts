@@ -1,10 +1,13 @@
 import { all, get, newId, now, run, tx } from './db.ts';
+import { recordedLearning } from './discoveries.ts';
 import type { Row } from './db.ts';
 import { SECRET_TEXT } from './attachments.ts';
 import { getChoice, getSetting } from './settings.ts';
 import { relatedItems, relevanceTerms } from './rankedsearch.ts';
 import { searchIndexReady } from './searchindex.ts';
 import { touchProject } from './store.ts';
+import { BUILDER_KNOWLEDGE_TEXT, freshBuilder } from './builderprompt.ts';
+import { localHost } from './hosts.ts';
 
 /**
  * Project knowledge: a page of short notes of durable facts agents learned about a project (where things live, how to
@@ -129,11 +132,12 @@ type Selectable = Renderable & { id: string; created_at: number; updated_at: num
 const isConfirmed = (n: Selectable) => n.confirmed_at != null && n.confirmed_at >= n.updated_at;
 
 /**
- * Which notes an agent is given within `budget` characters of the rendered page: confirmed notes (the most recently
+ * Which notes an agent is given within `budget` characters of the rendered page: the notes `first` picks (a brief's
+ * Environment notes) in at most half the budget, then confirmed notes (the most recently
  * confirmed first) in at most half the budget, then any remaining notes in `relevant` order (the agent's
  * task), then the newest. A note that does not fit is skipped and the next one tried.
  */
-export function selectNotes<T extends Selectable>(notes: T[], budget: number, relevant: string[] = []): { included: T[]; excluded: T[]; used: number } {
+export function selectNotes<T extends Selectable>(notes: T[], budget: number, relevant: string[] = [], first: (n: T) => boolean = () => false): { included: T[]; excluded: T[]; used: number } {
   const byId = new Map(notes.map((n) => [n.id, n]));
   const confirmed = notes.filter(isConfirmed).sort((a, b) => b.confirmed_at! - a.confirmed_at!);
   const newest = [...notes].sort((a, b) => b.updated_at - a.updated_at);
@@ -151,6 +155,7 @@ export function selectNotes<T extends Selectable>(notes: T[], budget: number, re
       est += cost;
     }
   };
+  fill(notes.filter(first).sort((a, b) => a.created_at - b.created_at), budget / 2);
   fill(confirmed, budget / 2);
   fill(relevant.map((id) => byId.get(id)).filter((n): n is T => !!n), budget);
   fill(newest, budget);
@@ -204,6 +209,8 @@ function deliveredNotes(projectId: string, agent?: Row) {
  */
 export function knowledgeForPrompt(projectId: string, agent?: Row): string | null {
   if (!knowledgeOn(projectId)) return null;
+  // A fresh builder gets the notes relevant to its task in its brief (freshworker.ts), not the page (builderprompt.ts).
+  if (freshBuilder(agent)) return BUILDER_KNOWLEDGE_TEXT;
   const { included, left } = deliveredNotes(projectId, agent);
   const more = left ? `\n\n(${left} more note${left === 1 ? ' is' : 's are'} not shown here: find with kind "knowledge", or read_knowledge, returns ${left === 1 ? 'it' : 'them'}.)` : '';
   return renderPage(included) + more;
@@ -212,15 +219,35 @@ export function knowledgeForPrompt(projectId: string, agent?: Row): string | nul
 /** A builder's subagents get a short page: they have no Helm tools to read the rest. */
 export const SUBAGENT_BUDGET = 3000;
 
+/** The most of a host's notes a brief carries (MACHINE_NOTE_MAX is what agents may grow them to). */
+export const MACHINE_BRIEF_MAX = 2000;
+
+/** This machine's notes (the local host's, kept on the Hosts page and by note_knowledge host), as a brief section. */
+export function machineSection(): string {
+  const h = localHost();
+  const notes = String(h.notes ?? '').trim();
+  if (!notes) return '';
+  const text = notes.length > MACHINE_BRIEF_MAX ? `${notes.slice(0, MACHINE_BRIEF_MAX - 1)}…` : notes;
+  return `## This machine (${h.name})\n${text}`;
+}
+
 /**
- * The notes for a builder's subagents (subagents.ts, the SDK `agents` prompts): the same choice new agents get
- * (confirmed notes, then the most relevant to the builder's task), within SUBAGENT_BUDGET. '' when off or empty.
+ * The notes for a builder's subagents (subagents.ts, the SDK `agents` prompts) and a fresh builder's brief: this
+ * machine's notes first (outside the budget, which is project knowledge's), then the project's Environment notes in at
+ * most half of `budget`, then confirmed notes and the most relevant to the builder's task. '' when there is nothing.
  */
 export function knowledgeForSubagent(projectId: string, builder?: Row, budget = SUBAGENT_BUDGET): string {
-  if (!knowledgeOn(projectId)) return '';
-  const rows = projectRows(projectId);
-  const { included } = selectNotes(rows, budget, relevantNotes(projectId, rows, agentContext(builder)));
-  return included.length ? `# Project knowledge (what earlier agents learned here; may be out of date, so verify before relying on it)\n${renderPage(included)}` : '';
+  const machine = machineSection();
+  let page = '';
+  if (knowledgeOn(projectId)) {
+    const rows = projectRows(projectId);
+    const isEnv = (n: { topic: string }) => n.topic === 'Environment';
+    const { included } = selectNotes(rows, budget, relevantNotes(projectId, rows, agentContext(builder)), isEnv);
+    // Environment first: it is about the machine, as the section above it.
+    page = [renderPage(included.filter(isEnv)), renderPage(included.filter((n) => !isEnv(n)))].filter(Boolean).join('\n\n');
+  }
+  const body = [machine, page].filter(Boolean).join('\n\n');
+  return body ? `# Project knowledge (what earlier agents learned here; may be out of date, so verify before relying on it)\n${body}` : '';
 }
 
 /** The builder's subagent definitions with the knowledge page appended to each prompt. */
@@ -259,7 +286,7 @@ export function renderForTool(projectId: string, topic?: string, paths?: string[
 
 /** Text that reads as progress on a task rather than a durable fact about the project. */
 const PROGRESS = [
-  { re: /\b(task|disc|ag|rp|pv)_[0-9a-f]{10}\b/, why: 'it names a Helm task, discussion, agent or report' },
+  { re: /\b(task|disc|ag|rp|pr|pv)_[0-9a-f]{10}\b/, why: 'it names a Helm item' },
   { re: /^\s*(I|we)\s+(have\s+|just\s+|then\s+)?(fixed|added|changed|did|finished|implemented|updated|made|started|completed|merged|wrote|removed|refactored|tried)\b/im, why: 'it says what you did' },
   { re: /\b(today|yesterday|this session|this task|my task|so far|still to do|next step|next I|work in progress|WIP|I am working|I'm working|I will)\b/i, why: 'it is about the current work' },
 ];
@@ -308,7 +335,13 @@ export function checkNote(input: Required<NoteInput>, opts: { agent: boolean; by
     }
   }
   if (opts.agent) {
-    const hit = PROGRESS.find((p) => p.re.test(`${title}\n${body}`));
+    const named = `${title}\n${body}`.match(PROGRESS[0].re);
+    if (named) {
+      return {
+        error: `Not recorded: it names ${named[0]}. A note may not name a Helm task, discussion, agent, report or preview (ids like task_…): every future agent reads it after that item is gone. Drop the id and state the fact itself.`,
+      };
+    }
+    const hit = PROGRESS.slice(1).find((p) => p.re.test(`${title}\n${body}`));
     if (hit) {
       return {
         error: `Not recorded: ${hit.why}. Project knowledge is for durable facts a future agent would otherwise have to rediscover (where things live, how to build, run or test, conventions, pitfalls, the environment), written so they stay true after your task. Progress and what you did belong in your report, the task's thread or the journal.`,
@@ -471,19 +504,19 @@ export function seedMessage(projectId: string): string {
 /** A worker that made at least this many tool calls of its own (not Helm's) did some finding out. */
 export const NUDGE_TOOL_CALLS = 4;
 export const NUDGE_TEXT =
-  'Not completed yet. Before you finish: record what cost you time to find out about this project with note_knowledge (commands, where things live, pitfalls), or call complete_task again with nothing_to_record: true if there is nothing a future agent would need.';
+  'Not completed yet. Before you finish: record what this task taught you: findings and dead ends with note_discovery, and what cost you time to find out about this project with note_knowledge (commands, where things live, pitfalls); or call complete_task again with nothing_learned: true if there is nothing worth keeping.';
 
 /**
  * complete_task's one question (no extra turn: the tool result asks). Returns the text to answer with instead of
  * completing, or null to complete. Asked at most once per agent, only of workers (spawned, not quick helpers, not
  * managers) on a project with knowledge on, that made NUDGE_TOOL_CALLS or more tool calls of their own and never
- * recorded a note.
+ * recorded a note or a discovery (discoveries.ts).
  */
-export function finishNudge(agentId: string, opts: { manager: boolean; nothingToRecord?: boolean }): string | null {
+export function finishNudge(agentId: string, opts: { manager: boolean; nothingLearned?: boolean }): string | null {
   const a = get('SELECT id, project_id, parent_id, quick, knowledge_asked FROM agents WHERE id = ?', agentId);
-  if (!a || !a.parent_id || a.quick || opts.manager || opts.nothingToRecord || a.knowledge_asked) return null;
+  if (!a || !a.parent_id || a.quick || opts.manager || opts.nothingLearned || a.knowledge_asked) return null;
   if (!knowledgeOn(a.project_id)) return null;
-  if (get('SELECT 1 AS x FROM knowledge_notes WHERE project_id = ? AND (added_agent = ? OR updated_agent = ?) LIMIT 1', a.project_id, agentId, agentId)) return null;
+  if (recordedLearning(agentId, a.project_id)) return null;
   const calls = (get("SELECT COUNT(*) AS n FROM events WHERE agent_id = ? AND kind = 'tool' AND json_extract(data, '$.name') NOT LIKE 'mcp\\_\\_helm\\_\\_%' ESCAPE '\\'", agentId)?.n as number) ?? 0;
   if (calls < NUDGE_TOOL_CALLS) return null;
   run('UPDATE agents SET knowledge_asked = ? WHERE id = ?', now(), agentId);

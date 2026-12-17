@@ -105,7 +105,7 @@ test('summary, CSV and the director tool: per project, unknown tokens left out, 
   const b = setup('beta');
   const ta = a.task('Alpha task');
   db.run('UPDATE agents SET task_id = ? WHERE id = ?', ta.id, a.builder.id);
-  recordTurnUsage(agent(a.builder.id), mu(1000), 'skilled', 'builder');
+  recordTurnUsage(agent(a.builder.id), mu(1000), 'skilled', 'builder', { work: { input: 800, output: 200 } });
   db.advanceClock(30 * MIN);
   tasks.setTaskState(tasks.getTask(ta.id)!, 'done', USER);
   const tb = b.task('Beta secret task');
@@ -129,7 +129,7 @@ test('summary, CSV and the director tool: per project, unknown tokens left out, 
   assert.ok(csv.includes('Beta secret task') && !csv.includes('Alpha task'));
 
   const text = await a.call('get_telemetry', {});
-  assert.match(text, /Tokens per task: 1k/);
+  assert.match(text, /Work tokens per task: 1k/);
   assert.ok(text.includes(ta.id) && !text.includes(tb.id), 'only its own project');
 });
 
@@ -167,4 +167,44 @@ test('the director share counts all of the director\'s tokens, including turns o
   assert.equal(tel.tokenTotals({ project: p.project.id, tier: 'deep' }, 0, db.now() + 1).total, 6400);
   assert.match(tel.telemetryText(p.project.id), /Director share of all tokens: 68\.1% \(before –; 9k tokens in all\)/);
   assert.match(tel.telemetryText(p.project.id), /Tokens: 6k directing, 3k building, 500 subagents/);
+});
+
+test('director wake-ups by cause with tokens, and how often the "user must act" note was right (task_abfa297ed7)', async () => {
+  const { wakeCost, askAccuracy, causeOf } = await import('./wakecost.ts');
+  const p = setup('wake');
+  const d = p.director;
+  let used = 0;
+  const turn = (text: string, from: string, tokens: number, during?: () => void) => {
+    addEvent(agent(d.id), 'inbound', { from: { kind: from, name: 'x' }, text, dialogue: false, about: null });
+    during?.();
+    used += tokens;
+    recordTurnUsage(agent(d.id), mu(used), 'deep', 'director', { task: null });
+    addEvent(agent(d.id), 'result', { ok: true });
+    db.advanceClock(1000);
+  };
+  const base = db.now();
+  turn('Hello', 'user', 100);
+  turn('<presence at="x"/> Again', 'user', 50);
+  turn(`<agent-report from="B" id="${p.builder.id}">done</agent-report>`, 'agent', 400);
+  turn('<helm-note kind="checks">ran</helm-note>', 'system', 30);
+  turn('<helm-note kind="user-ask">You wrote "please test": that reads as something the user must do</helm-note>', 'system', 20); // nothing filed: wrong
+  turn('<helm-note kind="user-ask">You wrote "decide X"</helm-note>', 'system', 20, () => db.run("INSERT INTO inbox (id, project_id, agent_id, kind, title, created_at, status) VALUES ('wq1', ?, ?, 'question', 'X?', ?, 'open')", p.project.id, d.id, db.now()));
+  const now = db.now();
+  const w = wakeCost({ project: p.project.id }, base - 1, now + 1, base - 1000);
+  const by = Object.fromEntries(w.lines.map((l) => [l.cause, l]));
+  assert.equal(by.user.turns, 2);
+  assert.equal(by.user.tokens, 150);
+  assert.equal(by['agent-report'].tokens, 400);
+  assert.equal(by['note:checks'].turns, 1);
+  assert.equal(by['note:user-ask'].turns, 2);
+  assert.equal(w.lines[0].cause, 'agent-report', 'costliest first');
+  assert.ok(w.lines[0].lever);
+  assert.equal(w.total, 620);
+  assert.equal(causeOf([{ data: { text: '<project-message from="p">x</project-message>', from: { kind: 'system' } } }]), 'project-message');
+  const a = askAccuracy({ project: p.project.id }, base - 1, now + 1);
+  assert.deepEqual([a.sent, a.right, a.nothing, a.pct, a.flagged], [2, 1, 1, 50, false]);
+  const text = await p.call('get_telemetry', { section: 'focus' });
+  assert.match(text, /Director wake-ups by cause, last 7 days \(6 turns/);
+  assert.match(text, /1\. An agent's report: 1 turn\(s\), 400 tokens/);
+  assert.match(text, /"User must act" notes: 2 sent.*1 followed by a filed request \(right\), 1 by "nothing needed": 50% right/);
 });

@@ -7,7 +7,7 @@ import type { Row } from './db.ts';
 // wherever a tool takes an id.
 
 /** Prefixes of the ids newId() makes for items a reference can name. */
-export const REF_PREFIXES = ['task', 'disc', 'doc', 'pv', 'rp', 'ag', 'att', 'tb', 'host'] as const;
+export const REF_PREFIXES = ['task', 'disc', 'doc', 'pv', 'rp', 'ag', 'att', 'tb', 'host', 'term', 'tool'] as const;
 export const REF_ID = new RegExp(`^(?:${REF_PREFIXES.join('|')})_[0-9a-f]{10}$`);
 
 /** The reference an agent can paste: [[id]]. */
@@ -20,7 +20,7 @@ export function unref(s: string): string {
 }
 
 /** Tool parameters that name an item. Only these are unwrapped: free text (bodies, summaries, answers) is kept as written. */
-const ID_KEYS = new Set(['id', 'ids', 'task', 'for_task', 'discussion', 'doc', 'docs', 'entry', 'preview', 'previews', 'report', 'duplicate_of', 'agent', 'driver', 'because', 'before', 'after', 'update_of', 'host']);
+const ID_KEYS = new Set(['id', 'ids', 'term', 'tool', 'into', 'merge', 'task', 'for_task', 'discussion', 'doc', 'docs', 'entry', 'preview', 'previews', 'report', 'duplicate_of', 'agent', 'driver', 'because', 'before', 'after', 'update_of', 'host']);
 
 /** Tool input with id parameters given as [[id]] (agents copy them from results) replaced by the id. */
 export function unrefInput<T>(v: T, key = ''): T {
@@ -30,7 +30,7 @@ export function unrefInput<T>(v: T, key = ''): T {
   return v;
 }
 
-export type RefKind = 'task' | 'discussion' | 'doc' | 'preview' | 'report' | 'agent' | 'attachment' | 'toolbox' | 'host';
+export type RefKind = 'task' | 'discussion' | 'doc' | 'preview' | 'report' | 'agent' | 'attachment' | 'toolbox' | 'host' | 'term' | 'tool';
 export type RefInfo = {
   id: string;
   kind: RefKind;
@@ -103,6 +103,16 @@ export function resolveRef(id: string): RefInfo | null {
       : null;
     const owner = a.owner_kind === 'doc' ? route('p', a.project_id, 'spec', a.owner_id) : taskId ? resolveRef(taskId)?.href : null;
     return base('attachment', a, a.name, '', owner ?? `/api/attachments/${a.id}/file`, a.kind === 'image' ? `/api/attachments/${a.id}/file` : null);
+  }
+  if (prefix === 'term') {
+    // A merged term's old id resolves to the term it was merged into; a term opens its card (Glossary page).
+    const t = get('SELECT id, project_id, name, proposed FROM terms WHERE id = ?', id) ?? get('SELECT t.id, t.project_id, t.name, t.proposed FROM term_redirects x JOIN terms t ON t.id = x.term_id WHERE x.old_id = ?', id);
+    return t ? { ...base('term', t, t.name, t.proposed ? 'proposed' : '', route('p', t.project_id, 'glossary', t.id)), id } : null;
+  }
+  if (prefix === 'tool') {
+    // A project tool (projecttools.ts) opens its card on the Tools page.
+    const t = get('SELECT id, project_id, name, kind FROM project_tools WHERE id = ?', id);
+    return t ? base('tool', t, t.name, '', route('p', t.project_id, 'tools', t.id)) : null;
   }
   if (prefix === 'tb') {
     const t = get('SELECT id, name, status FROM toolbox_items WHERE id = ?', id);

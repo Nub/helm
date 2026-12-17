@@ -3,9 +3,11 @@ import type { Row } from './db.ts';
 import { activity, commandKind } from './activity.ts';
 import type { Category, Span } from './activity.ts';
 import { commandGroup, commandText } from './commandgroups.ts';
-import { taskTimes } from './worktime.ts';
+import { minusSpans, spansTotal, taskTimes, workSpans } from './worktime.ts';
 import { hostFreeWaitMs } from './commands.ts';
 import { sinceSql } from './telemetryreset.ts';
+import { taskWork, workTotal } from './usage.ts';
+import { gptTaskUsage } from './codex.ts';
 
 /**
  * Per task: where its time went, down to the model's time and each tool and command (the user's ask: "running test
@@ -46,23 +48,41 @@ export const KINDS: Record<string, string> = {
   subagents: 'Subagents',
   tools: 'Other tools',
   idle: 'Idle within a turn',
+  starting: 'Starting and resuming',
+  queue: 'Waiting for a host or GPU',
+  agents: 'Waiting on other agents',
+  director: 'Waiting for the director',
+  rate: 'Rate limited',
+  restart: 'Helm restarting',
+  stopped: 'Stopped with nothing running',
   other: 'Not attributed',
 };
+/** Kinds that are waits inside the work time, not work ("working X · waiting Y"). */
+export const WAIT_KINDS = new Set(['queue', 'director', 'rate', 'restart', 'stopped']);
 
 export type Run = { at: number; ms: number; failed: boolean };
-export type TimeItem = { kind: string; key: string; label: string; ms: number; idle_ms: number; runs: Run[]; failed: number; alongside: boolean };
+/** wait: a wait inside the work time, not work (WAIT_KINDS, and the waits on a background command). */
+export type TimeItem = { kind: string; key: string; label: string; ms: number; idle_ms: number; runs: Run[]; failed: number; alongside: boolean; wait?: boolean };
 export type TaskTime = {
   task_id: string;
   work_ms: number | null;
   /** What the transcripts account for on the main line; other_ms is the rest of the work time. */
   measured_ms: number;
   other_ms: number;
+  /** Of the work time, what was waiting (items marked wait); absent in breakdowns kept before it was. */
+  waiting_ms?: number;
   items: TimeItem[];
   kinds: { kind: string; label: string; ms: number }[];
   outside: { waiting_you_ms: number; review_ms: number; queued_ms: number; host_free_ms: number };
-  model: { turns: number; slow_turns: number; tokens: number };
+  /** gpt: GPT calls for the task (codex.ts gptTaskUsage), apart from Claude's tokens; absent in breakdowns kept before. */
+  model: { turns: number; slow_turns: number; tokens: number; gpt?: { calls: number; tokens: number } };
   computed_at: number;
+  /** TASK_TIME_VERSION it was computed by; absent: 1. */
+  v?: number;
 };
+
+/** The version of these rules a kept breakdown was computed by (2: the waits between turns are attributed). */
+export const TASK_TIME_VERSION = 2;
 
 /** A run of the model longer than this is marked slow. */
 export const SLOW_TURN_MS = 2 * 60_000;
@@ -110,6 +130,93 @@ function windows(t: Row, end: number): [number, number][] {
   return out;
 }
 
+type S = [number, number];
+const meet = (x: S[], y: S[]): S[] => minusSpans(x, minusSpans(x, y));
+type WaitItem = { kind: string; key: string; label: string; ms: number; runs: Run[]; wait?: boolean };
+
+/** What woke the driver after it ended a turn, from the message's head: the wait it ended, if one is known. */
+function wokenBy(head: string, before: string): 'restart' | 'rate' | 'queue' | 'stopped' | null {
+  if (/^<helm-note>Helm was updated|^<agent-report from="Director"[^>]*>\s*Helm was restarted/.test(head)) return 'restart';
+  if (/usage limit has reset/i.test(head) || /hit your [\w ]*limit/i.test(before)) return 'rate';
+  if (/^<helm-note kind="host">Your turn/.test(head)) return 'queue';
+  // Nudged: the director or a watchdog woke a driver that had stopped with nothing in hand.
+  if (/^<agent-report from="Director"|^<helm-note kind="(watchdog|progress)"|^<helm-note>The user is (still away|back)/.test(head)) return 'stopped';
+  return null;
+}
+
+/**
+ * The work time the transcript's gap rules leave out (above all the waits between turns: activity charges nothing
+ * before an inbound message), told by what the database shows was happening then. In order, each stretch charged to
+ * the first that covers it: Helm restarting (the driver woken by the restart note), rate limited (a rate-limit error,
+ * or woken when a usage limit reset), a question to the director open, a host or GPU queue (a parked command until it
+ * ran, a heavy job until it started, or woken by a grant), one of the driver's background or Helm-run commands running
+ * (one item per command group), other agents of the task working, starting and resuming (before the driver's first
+ * event of an Active stretch, and context summarising), and stopped with nothing running until a nudge woke it. At
+ * most `budget` (the unattributed time) is charged; the rest stays "Not attributed".
+ */
+function waitsOf(t: Row, end: number, win: S, main: string, mainSpans: S[], others: S[], budget: number): WaitItem[] {
+  const work = meet(workSpans(t, end) ?? [win], [win]);
+  let left = minusSpans(work, mainSpans);
+  if (!left.length) return [];
+  const from = left[0][0];
+  const evs = all(
+    `SELECT ts, kind, CASE WHEN kind IN ('inbound', 'result', 'note') THEN substr(json_extract(data, '$.text'), 1, 160) WHEN kind = 'error' THEN substr(json_extract(data, '$.message'), 1, 80) END AS head
+       FROM events WHERE agent_id = ? AND ts >= ? AND ts <= ? AND kind IN ('inbound', 'text', 'tool', 'tool_result', 'result', 'note', 'error') ORDER BY id`,
+    main, from - 6 * 3600_000, end,
+  );
+  const tr = evs.filter((e) => e.kind !== 'note' && e.kind !== 'error');
+  const nextAfter = (ts: number, kind?: string) => Number(tr.find((e) => e.ts > ts && (!kind || e.kind === kind))?.ts ?? end);
+  // Between turns, by what woke it.
+  const woke: Record<string, S[]> = { restart: [], rate: [], queue: [], stopped: [] };
+  for (let i = 1; i < tr.length; i++) {
+    const p = tr[i - 1];
+    if (p.kind !== 'result' && tr[i].kind !== 'inbound') continue;
+    const wake = tr.slice(i).find((e) => e.kind === 'inbound');
+    const why = wokenBy(String(wake?.head ?? ''), String(p.head ?? ''));
+    if (why) woke[why].push([Number(p.ts), Number(tr[i].ts)]);
+  }
+  const rateErrs = evs.filter((e) => e.kind === 'error' && /rate_limit/.test(String(e.head))).map((e): S => [Number(e.ts), nextAfter(Number(e.ts))]);
+  const director = all("SELECT created_at, COALESCE(answered_at, ?) AS done_at FROM consults WHERE asker_id = ? AND kind = 'question' AND created_at < ? AND COALESCE(answered_at, ?) > ?", end, main, end, end, from).map((r): S => [Number(r.created_at), Number(r.done_at)]);
+  const parked = all('SELECT p.parked_at, r.started_at FROM parked_commands p LEFT JOIN running_commands r ON r.id = p.id WHERE p.agent_id = ? AND p.parked_at < ? AND p.parked_at > ?', main, end, from - 6 * 3600_000).map((r): S => [Number(r.parked_at), r.started_at != null ? Number(r.started_at) : nextAfter(Number(r.parked_at), 'inbound')]);
+  const heavy = all('SELECT asked_at, COALESCE(started_at, ended_at) AS s FROM heavy_jobs WHERE agent_id = ? AND asked_at < ? AND COALESCE(started_at, ended_at, ?) > ?', main, end, end, from).map((r): S => [Number(r.asked_at), Number(r.s ?? end)]);
+  const commands = all('SELECT command, started_at, COALESCE(ended_at, ?) AS ended_at FROM running_commands WHERE (agent_id = ? OR session_agent_id = ?) AND started_at < ? AND COALESCE(ended_at, ?) > ? ORDER BY started_at', end, main, main, end, end, from);
+  const byGroup = new Map<string, { kind: string; label: string; spans: S[] }>();
+  for (const c of commands) {
+    const command = commandText(String(c.command));
+    const g = commandGroup(command);
+    const cat = commandKind(command);
+    const k = byGroup.get(g.key) ?? byGroup.set(g.key, { kind: CMD_KIND[cat] ?? 'command', label: `Waiting on a background command: ${g.intent}`, spans: [] }).get(g.key)!;
+    k.spans.push([Number(c.started_at), Number(c.ended_at)]);
+  }
+  // Starting: an Active stretch to the driver's first event in it; summarising: the note before it to the note after.
+  const starting: S[] = [[win[0], Math.min(win[1], nextAfter(win[0] - 1))]];
+  const notes = evs.filter((e) => e.kind === 'note');
+  for (const n of notes) if (/^Context about to be summarised/.test(String(n.head))) starting.push([Number(n.ts), Number(notes.find((m) => m.ts > n.ts && /^Context summarised/.test(String(m.head)))?.ts ?? n.ts)]);
+  const causes: { kind: string; key: string; label: string; spans: S[]; wait?: boolean }[] = [
+    { kind: 'restart', key: 'wait:restart', label: 'Helm restarting (an update)', spans: woke.restart, wait: true },
+    { kind: 'rate', key: 'wait:rate', label: 'Rate limited (an account limit)', spans: [...woke.rate, ...rateErrs], wait: true },
+    { kind: 'director', key: 'wait:director', label: 'Waiting for the director to answer', spans: director, wait: true },
+    { kind: 'queue', key: 'wait:queue', label: 'Waiting for a host or GPU (parked or queued)', spans: [...parked, ...heavy, ...woke.queue], wait: true },
+    ...[...byGroup].map(([key, g]) => ({ kind: g.kind, key: `bg:${key}`, label: g.label, spans: g.spans })),
+    { kind: 'agents', key: 'wait:agents', label: 'Waiting on other agents of the task', spans: others },
+    { kind: 'starting', key: 'wait:starting', label: 'Starting and resuming (process start, context summarising)', spans: starting },
+    { kind: 'stopped', key: 'wait:stopped', label: 'Stopped with nothing running, until nudged', spans: woke.stopped, wait: true },
+  ];
+  const out: WaitItem[] = [];
+  for (const c of causes) {
+    if (budget <= 0) break;
+    const hit = meet(left, c.spans);
+    let ms = spansTotal(hit);
+    if (ms < 1000) continue;
+    left = minusSpans(left, c.spans);
+    ms = Math.min(ms, budget);
+    budget -= ms;
+    const runs = hit.map(([a, b]) => ({ at: a, ms: b - a, failed: false }));
+    out.push({ kind: c.kind, key: c.key, label: c.label, ms, runs: runs.length > MAX_RUNS ? [...runs].sort((a, b) => b.ms - a.ms).slice(0, MAX_RUNS).sort((a, b) => a.at - b.at) : runs, ...(c.wait ? { wait: true } : {}) });
+  }
+  return out;
+}
+
 /** Compute a task's breakdown from what the database holds now. */
 export function computeTaskTime(t: Row, at = now()): TaskTime {
   const end = t.finished_at != null && (t.state === 'done' || t.state === 'dropped') ? Number(t.finished_at) : at;
@@ -119,19 +226,23 @@ export function computeTaskTime(t: Row, at = now()): TaskTime {
     t.driver_agent_id ?? '', t.id, t.id,
   );
   const ids = new Set(agents.map((a) => String(a.id)));
-  const spans: Span[] = [];
-  for (const [a, b] of windows(t, end)) if (b > a && ids.size) activity(all, t.project_id, a, b + 1, () => 0, () => 'x', undefined, { agents: ids, onSpan: (s) => spans.push(s) });
-  // The main line: the driver, else the agent with the most measured time.
-  const per = new Map<string, number>();
-  for (const s of spans) if (s.category !== 'waiting_user') per.set(s.agent_id, (per.get(s.agent_id) ?? 0) + s.ms);
-  const main = t.driver_agent_id && per.has(t.driver_agent_id) ? t.driver_agent_id : [...per].sort((x, y) => y[1] - x[1])[0]?.[0] ?? null;
+  const wins = windows(t, end);
+  const spans: (Span & { w: number })[] = [];
+  wins.forEach(([a, b], w) => b > a && ids.size && activity(all, t.project_id, a, b + 1, () => 0, () => 'x', undefined, { agents: ids, onSpan: (s) => spans.push({ ...s, w }) }));
+  // The main line of each Active stretch: the driver if it worked in it, else the agent with the most measured time
+  // there (a task whose driver was replaced: the earlier driver's stretches are its main line).
+  const mains = wins.map((_, w) => {
+    const per = new Map<string, number>();
+    for (const s of spans) if (s.w === w && s.category !== 'waiting_user') per.set(s.agent_id, (per.get(s.agent_id) ?? 0) + s.ms);
+    return t.driver_agent_id && per.has(t.driver_agent_id) ? String(t.driver_agent_id) : ([...per].sort((x, y) => y[1] - x[1])[0]?.[0] ?? null);
+  });
   const items = new Map<string, TimeItem & { calls: Map<string, Run> }>();
   let turns = 0;
   let slow = 0;
   for (const s of spans) {
     if (s.category === 'waiting_user') continue;
     const it = itemOf(s);
-    const alongside = s.agent_id !== main;
+    const alongside = s.agent_id !== mains[s.w];
     const key = `${alongside ? 'a:' : ''}${it.key}`;
     const item = items.get(key) ?? items.set(key, { ...it, ms: 0, idle_ms: 0, runs: [], failed: 0, alongside, calls: new Map() }).get(key)!;
     item.ms += s.ms;
@@ -156,8 +267,30 @@ export function computeTaskTime(t: Row, at = now()): TaskTime {
   const measured = list.filter((i) => !i.alongside).reduce((n, i) => n + i.ms, 0);
   const times = taskTimes(t, at);
   const work = times.workMs;
-  const other = work == null ? 0 : Math.max(0, work - measured);
-  if (other > 0) list.push({ kind: 'other', key: 'other', label: 'Not attributed (between turns, or not in the transcript)', ms: other, idle_ms: 0, runs: [], failed: 0, alongside: false });
+  let other = work == null ? 0 : Math.max(0, work - measured);
+  // The work time the transcript's gap rules leave out, by what the database shows was happening then.
+  if (other > 0) {
+    const found = new Map<string, TimeItem>();
+    wins.forEach((win, w) => {
+      const main = mains[w];
+      if (!main || other <= 0) return;
+      const mine = spans.filter((s) => s.w === w && s.category !== 'waiting_user');
+      const mainSpans = mine.filter((s) => s.agent_id === main).map((s): S => [s.at - s.ms, s.at]);
+      const others = mine.filter((s) => s.agent_id !== main).map((s): S => [s.at - s.ms, s.at]);
+      for (const it of waitsOf(t, end, win, main, mainSpans, others, other)) {
+        const had = found.get(it.key);
+        if (had) {
+          had.ms += it.ms;
+          had.runs.push(...it.runs);
+          if (it.key.startsWith('bg:')) had.idle_ms += it.ms;
+        } else found.set(it.key, { ...it, idle_ms: it.key.startsWith('bg:') ? it.ms : 0, failed: 0, alongside: false });
+        other -= it.ms;
+      }
+    });
+    list.push(...found.values());
+    list.sort((a, b) => Number(a.alongside) - Number(b.alongside) || b.ms - a.ms);
+  }
+  if (other > 0) list.push({ kind: 'other', key: 'other', label: 'Not attributed (gaps the transcript and the records do not explain)', ms: other, idle_ms: 0, runs: [], failed: 0, alongside: false });
   const kinds = Object.keys(KINDS)
     .map((k) => ({ kind: k, label: KINDS[k], ms: list.filter((i) => i.kind === k && !i.alongside).reduce((n, i) => n + i.ms, 0) }))
     .filter((k) => k.ms > 0)
@@ -168,11 +301,13 @@ export function computeTaskTime(t: Row, at = now()): TaskTime {
     work_ms: work,
     measured_ms: measured,
     other_ms: other,
+    waiting_ms: list.filter((i) => !i.alongside && i.wait).reduce((n, i) => n + i.ms, 0),
     items: list,
     kinds,
     outside: { waiting_you_ms: p?.waitingYouMs ?? 0, review_ms: p?.reviewMs ?? 0, queued_ms: p?.queuedMs ?? 0, host_free_ms: hostFreeWaitMs(t.id) },
-    model: { turns, slow_turns: slow, tokens: Number(get('SELECT COALESCE(SUM(tokens), 0) AS n FROM token_usage WHERE task_id = ?', t.id)?.n ?? 0) },
+    model: { turns, slow_turns: slow, tokens: workTotal(taskWork(t.id)), gpt: gptTaskUsage(t.id) },
     computed_at: at,
+    v: TASK_TIME_VERSION,
   };
 }
 
@@ -199,11 +334,18 @@ export function taskTime(taskId: string): TaskTime | null {
   return computeTaskTime(t);
 }
 
-/** Once, in small steps: finished tasks with history and no kept breakdown get one. Returns how many it filled. */
+/**
+ * Once, in small steps: finished tasks with no kept breakdown get one, and those kept by an older version of these
+ * rules (TASK_TIME_VERSION) are computed again while their driver's transcript still has its tool results (history
+ * reduction drops them, and a breakdown from what is left would be worse than the kept one). Returns how many it did.
+ */
 export function backfillTaskTime(limit = 50): number {
   const rows = all(
-    "SELECT t.id FROM tasks t WHERE t.kind = 'task' AND t.state IN ('done', 'dropped') AND t.started_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM task_time x WHERE x.task_id = t.id) ORDER BY t.finished_at DESC LIMIT ?",
-    limit,
+    `SELECT t.id FROM tasks t LEFT JOIN task_time x ON x.task_id = t.id
+      WHERE t.kind = 'task' AND t.state IN ('done', 'dropped') AND t.started_at IS NOT NULL
+        AND (x.task_id IS NULL OR (COALESCE(json_extract(x.data, '$.v'), 1) < ? AND EXISTS (SELECT 1 FROM events e WHERE e.agent_id = t.driver_agent_id AND e.kind = 'tool_result' AND e.ts >= t.started_at AND e.ts <= t.finished_at)))
+      ORDER BY t.finished_at DESC LIMIT ?`,
+    TASK_TIME_VERSION, limit,
   );
   for (const r of rows) recordTaskTime(r.id);
   return rows.length;
@@ -232,10 +374,10 @@ export function topSentence(x: TaskTime): string {
 /** For the director (get_telemetry task): the whole breakdown as lines. */
 export function taskTimeText(x: TaskTime): string {
   const lines = [
-    `Work time ${x.work_ms == null ? 'unknown' : mins(x.work_ms)}; the transcript accounts for ${mins(x.measured_ms)}${x.other_ms ? `, ${mins(x.other_ms)} not attributed` : ''}.`,
+    `Work time ${x.work_ms == null ? 'unknown' : mins(x.work_ms)}${x.waiting_ms && x.work_ms ? ` (working ${mins(x.work_ms - x.waiting_ms)} · waiting ${mins(x.waiting_ms)})` : ''}; the transcript accounts for ${mins(x.measured_ms)}${x.other_ms ? `, ${mins(x.other_ms)} not attributed` : ''}.`,
     `Biggest: ${topSentence(x) || 'nothing measured'}.`,
-    `Model: ${x.model.turns} stretches, ${x.model.slow_turns} over ${SLOW_TURN_MS / 60_000} min; ${Math.round(x.model.tokens / 1000)}k tokens.`,
-    ...x.items.map((i) => `- ${i.alongside ? '(alongside) ' : ''}${KINDS[i.kind]} · ${i.label}: ${mins(i.ms)}${i.runs.length > 1 ? `, ${i.runs.length} runs` : ''}${i.failed ? `, ${i.failed} failed` : ''}${i.idle_ms ? `, ${mins(i.idle_ms)} idle on it` : ''}`),
+    `Model: ${x.model.turns} stretches, ${x.model.slow_turns} over ${SLOW_TURN_MS / 60_000} min; ${Math.round(x.model.tokens / 1000)}k work tokens${x.model.gpt?.calls ? `; GPT apart: ${x.model.gpt.calls} call${x.model.gpt.calls === 1 ? '' : 's'}, ${Math.round(x.model.gpt.tokens / 1000)}k tokens` : ''}.`,
+    ...x.items.map((i) => `- ${i.alongside ? '(alongside) ' : ''}${KINDS[i.kind]} · ${i.label}: ${mins(i.ms)}${i.runs.length > 1 ? `, ${i.runs.length} runs` : ''}${i.failed ? `, ${i.failed} failed` : ''}${i.idle_ms ? `, ${mins(i.idle_ms)} idle on it` : ''}${i.wait ? ' (a wait)' : ''}`),
     `Outside the work time: waiting on you ${mins(x.outside.waiting_you_ms)}, review ${mins(x.outside.review_ms)}, queued ${mins(x.outside.queued_ms)}, a host free while a heavy job waited ${mins(x.outside.host_free_ms)}.`,
   ];
   return lines.join('\n');

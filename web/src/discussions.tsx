@@ -6,13 +6,15 @@ import type { Discussion, DiscussionState, ProjectState, Task, TaskDetail, Threa
 import { Menu, TaskStateTag, focusThreadBox, toThreadLines } from './tasks';
 import type { TaskState } from './api';
 import { Thread } from './thread';
+import { useThreadPages } from './threadpages';
 import { References } from './attachments';
 import { TaskSpecBlock } from './spec';
 import { SpecEntryCard } from './specdiscuss';
 import { SpecWorkBar } from './specwork';
 import { Chips, Empty, Icon, Markdown, Sheet, Tag, ago, go, href, useAction , PlainRefs } from './ui';
 import { openChat } from './chat';
-import { ProposalArea, ProposalStrip, pinCtx } from './proposal';
+import { ProposalArea, ProposalStrip, linkedRequestId, pinCtx } from './proposal';
+import { NeedsYou } from './tasknow';
 import { Fold, FoldHead, StickyHead, useFold } from './fold';
 
 /**
@@ -111,13 +113,33 @@ export const batchDiscussions = (pid: string, ids: string[], action: 'stale' | '
 
 // ---------- the full list with search ----------
 
-type DiscFilter = 'all' | DiscussionState;
+/** Current: open and stale (the server sorts waiting on the user first, then open, then stale). */
+type DiscFilter = 'current' | DiscussionState | 'peer';
 
-/** `embedded`: a section of the Work page (work.tsx), under its heading. */
-export function DiscussionsPage({ s, embedded = false }: { s: ProjectState; embedded?: boolean }) {
+/**
+ * The shown discussions in the server's topic groups, in its order (largest first); a discussion in no group, or every
+ * one while the groups load, under Other. A group with nothing shown under the current filter is left out.
+ */
+function topicGroups(list: Discussion[], topics: { label: string; items: string[] }[] | null): { label: string; items: Discussion[] }[] {
+  const byId = new Map(list.map((d) => [d.id, d]));
+  const out: { label: string; items: Discussion[] }[] = [];
+  const placed = new Set<string>();
+  for (const t of topics ?? []) {
+    if (t.label === 'Other') continue;
+    const items = t.items.map((id) => byId.get(id)).filter((d): d is Discussion => !!d);
+    items.forEach((d) => placed.add(d.id));
+    if (items.length) out.push({ label: t.label, items });
+  }
+  const rest = list.filter((d) => !placed.has(d.id));
+  if (rest.length) out.push({ label: 'Other', items: rest });
+  return out;
+}
+
+/** The project's Discussions page (its own entry in the bottom bar, project.tsx). */
+export function DiscussionsPage({ s }: { s: ProjectState }) {
   const pid = s.project.id;
   const [q, setQ] = useState('');
-  const [filter, setFilter] = useState<DiscFilter>('all');
+  const [filter, setFilter] = useState<DiscFilter>('current');
   const [found, setFound] = useState<Discussion[] | null>(null);
   const [creating, setCreating] = useState(false);
   const query = q.trim();
@@ -139,10 +161,18 @@ export function DiscussionsPage({ s, embedded = false }: { s: ProjectState; embe
   }, [query, pid, s.discussions]);
 
   // Archived ones are not in the project's list: their filter asks the server.
-  const archived = useLive<{ discussions: Discussion[] }>(filter === 'archived' && !query ? `/api/projects/${pid}/discussions?state=archived` : null, (m) => m.type === 'project' && m.projectId === pid);
-  const base = query ? found ?? [] : filter === 'archived' ? archived.data?.discussions ?? [] : s.discussions;
-  // A search also lists discussions that became tasks; they count under All only. The server sorts the list.
-  const list = base.filter((d) => filter === 'all' || (d.kind !== 'task' && d.state === filter));
+  // So are threads with other projects' directors (From other projects): never part of the Discussions list.
+  const asked = (filter === 'archived' || filter === 'peer') && !query ? filter : null;
+  const fetched = useLive<{ discussions: Discussion[] }>(asked ? `/api/projects/${pid}/discussions?state=${asked}` : null, (m) => m.type === 'project' && m.projectId === pid);
+  const base = query ? found ?? [] : asked ? fetched.data?.discussions ?? [] : s.discussions;
+  // A search under Current lists every match, discussions that became tasks included. The server sorts the list.
+  const list = filter === 'peer' && !query ? base : base.filter((d) => (filter === 'current' ? !!query || (d.kind !== 'task' && (d.state === 'open' || d.state === 'stale')) : d.kind !== 'task' && d.state === filter));
+  const peers = s.peer_threads ?? 0;
+  // By topic: the list grouped by meaning (the server's groups over the project's discussions; GET …/topics).
+  const [byTopic, setByTopic] = useState(false);
+  const grouping = byTopic && !query && filter !== 'peer';
+  const topics = useLive<{ topics: { label: string; items: string[] }[] }>(grouping ? `/api/projects/${pid}/topics?kind=discussion` : null, (m) => m.type === 'project' && m.projectId === pid);
+  const groups = grouping ? topicGroups(list, topics.data?.topics ?? null) : null;
 
   // Selection mode: checkboxes, select-all for the filter, and an action bar for one batch call.
   const [selecting, setSelecting] = useState(false);
@@ -176,17 +206,17 @@ export function DiscussionsPage({ s, embedded = false }: { s: ProjectState; embe
 
   return (
     <section className="discussions-page">
-      {!embedded && (
-        <a className="back" href={href('p', pid)}>
-          <Icon name="back" size={16} /> Home
-        </a>
-      )}
-      <div className="section-head">
-        {embedded ? <h2>Discussions</h2> : <h1 className="page-title">Discussions</h1>}
+      <h1 className="sr-only">Discussions</h1>
+      <div className="section-head disc-head">
         <span className="row">
           {!selecting && list.length > 0 && (
             <button className="btn small quiet" onClick={() => setSelecting(true)}>
               Select
+            </button>
+          )}
+          {list.length > 0 && filter !== 'peer' && !query && (
+            <button className={`btn small quiet${byTopic ? ' on' : ''}`} aria-pressed={byTopic} onClick={() => setByTopic(!byTopic)}>
+              By topic
             </button>
           )}
           <button className="btn small" onClick={() => setCreating(true)}>
@@ -200,28 +230,44 @@ export function DiscussionsPage({ s, embedded = false }: { s: ProjectState; embe
           value={filter}
           onChange={setFilter}
           options={[
-            { id: 'all', label: 'All' },
+            { id: 'current', label: 'Current' },
             { id: 'open', label: 'Open' },
             { id: 'stale', label: 'Stale' },
             { id: 'settled', label: 'Closed' },
             { id: 'archived', label: 'Archived' },
+            ...(peers || filter === 'peer' ? [{ id: 'peer' as const, label: 'From other projects' }] : []),
           ]}
         />
       </div>
       {selecting && (
         <label className="disc-select-all small">
-          <input type="checkbox" checked={all} onChange={() => setPicked(all ? [] : selectable)} /> Select all{filter !== 'all' ? ` ${DISCUSSION_STATE_LABEL[filter as DiscussionState].toLowerCase()}` : ''}
+          <input type="checkbox" checked={all} onChange={() => setPicked(all ? [] : selectable)} /> Select all{filter !== 'current' && filter !== 'peer' ? ` ${DISCUSSION_STATE_LABEL[filter as DiscussionState].toLowerCase()}` : ''}
         </label>
       )}
       {query && found === null && <div className="loading">Searching…</div>}
       {list.length === 0 && (query ? found !== null : true) && (
-        <Empty title={query ? 'Nothing matches' : 'No discussions yet'} />
+        <Empty title={query ? 'Nothing matches' : filter === 'peer' ? 'No threads with other projects' : 'No discussions yet'} />
       )}
-      <div className="stack">
-        {list.map((d) => (
-          <DiscussionRow key={d.id} d={d} pid={pid} full selecting={selecting} selected={picked.includes(d.id)} onSelect={toggle} />
-        ))}
-      </div>
+      {groups ? (
+        groups.map((g) => (
+          <div className="disc-topic" key={g.label + g.items[0].id}>
+            <h2 className="disc-topic-head small">
+              {g.label} <span className="muted">· {g.items.length}</span>
+            </h2>
+            <div className="stack">
+              {g.items.map((d) => (
+                <DiscussionRow key={d.id} d={d} pid={pid} full selecting={selecting} selected={picked.includes(d.id)} onSelect={toggle} />
+              ))}
+            </div>
+          </div>
+        ))
+      ) : (
+        <div className="stack">
+          {list.map((d) => (
+            <DiscussionRow key={d.id} d={d} pid={pid} full selecting={selecting} selected={picked.includes(d.id)} onSelect={toggle} />
+          ))}
+        </div>
+      )}
       {selecting && (
         <div className="disc-bar" role="toolbar" aria-label="Selected discussions">
           <span className="disc-bar-n small">{picked.length} selected</span>
@@ -298,7 +344,8 @@ function RequestHolderView({ s, data }: { s: ProjectState; data: TaskDetail }) {
   const pid = s.project.id;
   const t = data.task;
   const root = s.agents.find((a) => !a.parent_id && a.status !== 'closed');
-  const lines = toThreadLines(data.timeline, s, root?.name ?? 'Director');
+  const paged = useThreadPages(data);
+  const lines = toThreadLines(paged.items, s, root?.name ?? 'Director');
   const waiting = t.needs_response;
   return (
     <section className="task-page disc-page holder-page">
@@ -308,17 +355,21 @@ function RequestHolderView({ s, data }: { s: ProjectState; data: TaskDetail }) {
       <header className="card task-head">
         <div className="row wrap">
           <Tag tone={waiting ? 'tone-accent' : ''}>{waiting ? `${waiting} waiting` : 'Nothing waiting'}</Tag>
-          <span className="muted small">{t.holder ? 'Requests from an agent with no task' : 'Record of requests answered in the old Inbox'} · updated {ago(t.updated_at)}</span>
+          <span className="muted small">{t.holder ? (t.holder.agent_id ? 'Requests from an agent with no task' : 'Requests that concern no task') : 'Record of requests answered in the old Inbox'} · updated {ago(t.updated_at)}</span>
         </div>
         <h1 className="page-title">{t.holder ? `Requests from ${t.holder.agent_name}` : t.title}</h1>
-        {t.holder ? (
+        {t.holder && !t.holder.agent_id ? (
+          <p className="muted">Helm's own requests that concern no task (an update, disk space, tools). Open ones also show under Needs you.</p>
+        ) : t.holder ? (
           <p className="muted">
-            <a href={href('p', pid, 'agents', t.holder.agent_id)}>{t.holder.agent_name}</a> · {t.holder.context}. Its permission requests are kept here while it has no task; open ones also show under Needs you.
+            <a href={href('p', pid, 'agents', t.holder.agent_id!)}>{t.holder.agent_name}</a> · {t.holder.context}. Its requests are kept here while it has no task; open ones also show under Needs you.
           </p>
         ) : (
           t.conclusion && <Markdown text={t.conclusion} />
         )}
       </header>
+      {/* Its open requests first, as on a task or discussion page (tasknow.tsx). */}
+      <NeedsYou t={t} s={s} />
       <Thread
         className="task-thread"
         label={`Requests in ${t.title}`}
@@ -329,6 +380,7 @@ function RequestHolderView({ s, data }: { s: ProjectState; data: TaskDetail }) {
         }
         lines={lines}
         loaded
+        earlier={paged.earlier}
         composer={false}
         empty={<div className="convo-empty"><p>No requests.</p></div>}
         placeholder=""
@@ -369,9 +421,11 @@ function DiscussionPage({ s, data }: { s: ProjectState; data: TaskDetail }) {
   const [threadOpen, toggleThread] = useFold('history', true);
   const state = override ?? d.state;
   const root = s.agents.find((a) => !a.parent_id && a.status !== 'closed');
-  const lines = toThreadLines(data.timeline, s, root?.name ?? 'Director', pinCtx(d.id, data.proposal));
-  // The director proposed a conclusion (task_post conclude): Conclude in the header uses the latest one.
-  const proposed = data.timeline.some((i) => i.type === 'message' && i.conclude);
+  // The thread's newest page, with older pages the reader loaded (threadpages.tsx).
+  const paged = useThreadPages(data);
+  const lines = toThreadLines(paged.items, s, root?.name ?? 'Director', pinCtx(d.id, data.proposal));
+  // The director proposed a conclusion (task_post conclude), anywhere in the thread: Conclude in the header uses the latest one.
+  const proposed = data.conclusion_proposed ?? data.timeline.some((i) => i.type === 'message' && i.conclude);
   const working = root?.status === 'working' ? { name: root.name, line: root.status_line } : null;
 
   const reopen = () =>
@@ -473,6 +527,9 @@ function DiscussionPage({ s, data }: { s: ProjectState; data: TaskDetail }) {
         <ThreadLinks pid={pid} label="For the task" links={d.about ? [d.about] : []} />
       </StickyHead>
 
+      {/* Needs response first, right under the title (tasknow.tsx); the request answered from the pinned proposal stays there. */}
+      <NeedsYou t={data.task} s={s} except={linkedRequestId(data.proposal)} />
+
       {/* Its Spec entry and references, collapsed under the title unless the user opened it (fold.tsx). */}
       <Fold kind="about" title="About this discussion" openByDefault={false} className="disc-more" label="About this discussion">
         {more}
@@ -495,6 +552,7 @@ function DiscussionPage({ s, data }: { s: ProjectState; data: TaskDetail }) {
         }
         lines={lines}
         loaded
+        earlier={paged.earlier}
         working={working}
         empty={
           <div className="convo-empty">

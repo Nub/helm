@@ -12,6 +12,7 @@ import { addEvent, getAgent, getProject, touchProject } from './store.ts';
 import { getTask, taskRef } from './tasks.ts';
 import { notifyRequest, safe } from './notify.ts';
 import { resolvePermission } from './agents.ts';
+import { insertRequest, moveRequest, pruneAuto } from './reqstate.ts';
 import { runnerOnly } from './role.ts';
 
 /**
@@ -80,11 +81,8 @@ function clearTimer(id: string) {
  * the first answer wins. `record.status` is what the row becomes ('answered' or 'dismissed').
  */
 export function settle(id: string, decision: PermissionDecision, record: { status: 'answered' | 'dismissed'; answer: string; by: string | null; reason?: string }): string | null {
-  const res = run(
-    `UPDATE inbox SET status = ?, answer = ?, answered_at = ?, decided_by = ?, decision_reason = ? WHERE id = ? AND status IN ('open', 'director', 'check')`,
-    record.status, record.answer, now(), record.by, record.reason ?? '', id,
-  );
-  if (!Number(res.changes)) {
+  const moved = moveRequest(id, record.status, { answer: record.answer, decidedBy: record.by, decisionReason: record.reason ?? '' }, { from: ['open', 'director', 'check'] });
+  if (!moved) {
     const row = get('SELECT status, decided_by FROM inbox WHERE id = ?', id);
     return row ? `Already answered${row.decided_by ? ` by ${byLabel(row.decided_by)}` : ''}.` : 'No such request.';
   }
@@ -111,7 +109,7 @@ export function toUser(id: string, why: string) {
   if (!row) return false;
   const payload = JSON.parse(row.payload);
   payload.triage = { ...(payload.triage ?? {}), fell: why };
-  run("UPDATE inbox SET status = 'open', payload = ? WHERE id = ? AND status IN ('director', 'check')", JSON.stringify(payload), id);
+  if (!moveRequest(id, 'open', { payload }, { from: ['director', 'check'] })) return false;
   clearTimer(id);
   if (row.task_id) run('UPDATE tasks SET updated_at = ? WHERE id = ?', now(), row.task_id);
   touchProject(row.project_id);
@@ -384,7 +382,7 @@ export function decideByDirector(director: Row, requestId: string, decision: Dir
   const why = reason.trim();
   if (decision === 'ask_user') {
     payload.triage = { ...(payload.triage ?? {}), passed: why, by: director.name };
-    run("UPDATE inbox SET status = 'open', payload = ?, decision_reason = ? WHERE id = ? AND status = 'director'", JSON.stringify(payload), why, item.id);
+    moveRequest(item.id, 'open', { payload, decisionReason: why }, { from: ['director'] });
     clearTimer(item.id);
     if (item.task_id) run('UPDATE tasks SET updated_at = ? WHERE id = ?', now(), item.task_id);
     touchProject(item.project_id);
@@ -504,12 +502,10 @@ export function recordAuto(input: { projectId: string; agent: Row; title: string
   const home =
     (a.task_id ? get('SELECT id FROM tasks WHERE id = ? AND project_id = ?', a.task_id, input.projectId) : undefined) ??
     get("SELECT id FROM tasks WHERE requests_agent_id = ? AND kind = 'discussion' ORDER BY created_at DESC LIMIT 1", a.id);
-  const t = now();
-  run(
-    `INSERT INTO inbox (id, project_id, agent_id, kind, title, body, options, payload, importance, blocking, status, answer, created_at, answered_at, task_id, decided_by, decision_reason)
-     VALUES (?,?,?,'permission',?,'','[]',?,4,1,'answered','Allow',?,?,?,'auto',?)`,
-    newId('in'), input.projectId, a.id, input.title, JSON.stringify(input.payload), t, t, home?.id ?? null, AUTO_REASON,
-  );
+  insertRequest({
+    projectId: input.projectId, agentId: a.id, kind: 'permission', title: input.title, body: '', payload: input.payload, importance: 4, blocking: true,
+    taskId: home?.id ?? null, status: 'answered', answer: 'Allow', decidedBy: 'auto', decisionReason: AUTO_REASON,
+  });
   touchProject(input.projectId);
 }
 
@@ -517,8 +513,7 @@ export const KEEP_AUTO_DAYS = 30;
 
 /** At startup: drop the record of automatic allows older than KEEP_AUTO_DAYS, so the table does not grow without bound. */
 export function pruneAutoDecisions(): number {
-  const res = run("DELETE FROM inbox WHERE decided_by = 'auto' AND created_at < ?", now() - KEEP_AUTO_DAYS * 86_400_000);
-  return Number(res.changes);
+  return pruneAuto(now() - KEEP_AUTO_DAYS * 86_400_000);
 }
 
 /** Permission requests decided on the user's behalf, newest first. */

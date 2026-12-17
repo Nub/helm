@@ -113,3 +113,79 @@ test('pollPlanUsage never throws, asks at most every few minutes', async () => {
   await u.pollPlanUsage({});
   assert.equal(asked, 1);
 });
+
+test('live work: each call adds to the turn row, so the task grows mid-turn; the result fills in tokens; re-sent context apart', () => {
+  const p = db.newId('pr');
+  db.run("INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?, 'p', '/nonexistent', 'Build', 'supervised', '{}', ?, ?)", p, db.now(), db.now());
+  db.run("INSERT INTO tasks (id, project_id, title, state, created_at, updated_at) VALUES ('task_live', ?, 't', 'active', ?, ?)", p, db.now(), db.now());
+  const a = agent(p, 'task_live');
+  const t = u.newWorkTracker();
+  const opts = { tier: null, who: 'builder', task: 'task_live' };
+  const c1 = u.noteCall(t, 'm1', { input_tokens: 5, cache_creation_input_tokens: 40_000, cache_read_input_tokens: 0, output_tokens: 100 })!;
+  assert.equal(c1.first, 40_005, 'a first call carries its whole context: the starting size');
+  u.noteStartContext(row(a), c1.first!);
+  let r = u.recordCallWork(row(a), null, c1, opts);
+  assert.equal(u.workTotal(u.taskWork('task_live')), 105);
+  const c2 = u.noteCall(t, 'm2', { input_tokens: 1, cache_creation_input_tokens: 2_000, cache_read_input_tokens: 40_005, output_tokens: 50 })!;
+  assert.equal(c2.first, null);
+  r = u.recordCallWork(row(a), r, c2, opts);
+  const mid = u.taskWork('task_live');
+  assert.deepEqual(mid, { input: 5 + 1_901, output: 150, subagents: 0, full: true }, 'grew before the turn ended');
+  assert.equal(u.taskResent('task_live'), 40_000 + 40_005 + 2_001 - 1_901, 'context re-sent: its own figure');
+  u.takeWork(t);
+  u.recordTurnUsage(row(a), mu(42_006, 150, 0), null, 'builder', { row: r, context: 42_006 });
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM token_usage WHERE task_id = ?', 'task_live')!.n, 1, 'one row per turn');
+  assert.equal(u.taskTokens('task_live'), 42_156);
+  assert.deepEqual(u.taskWork('task_live'), mid, 'the result does not count the work again');
+  assert.equal(u.taskWorkTokens('task_live'), 2_056);
+  // Starting size: the first builder's first call, kept once.
+  u.noteStartContext(row(a), 99_999);
+  assert.equal(row(a).start_context, 40_005);
+  assert.equal(db.get("SELECT start_context FROM tasks WHERE id = 'task_live'")!.start_context, 40_005);
+});
+
+test('estimates leave out tasks with rows from before the split', () => {
+  const p = db.newId('pr');
+  db.run("INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?, 'p', '/nonexistent', 'Build', 'supervised', '{}', ?, ?)", p, db.now(), db.now());
+  const a = agent(p, 'task_old');
+  db.run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at) VALUES (?, ?, 'task_old', 900000, ?)", p, a, db.now());
+  db.run("INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, work_in, work_out) VALUES (?, ?, 'task_old', 9000, ?, 100, 10)", p, a, db.now());
+  assert.equal(u.taskWorkTokens('task_old'), null);
+});
+
+test('a restarted running total records only what the turn\'s calls sent', () => {
+  assert.equal(u.turnDelta(34_000_000, 40_000_000, 2_400_000), 2_400_000, 'a restart is capped at what was sent');
+  assert.equal(u.turnDelta(1_500, 1_000, 9_999), 500, 'a normal turn keeps its delta');
+  const p = db.newId('pr');
+  db.run("INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?, 'p', '/nonexistent', 'Build', 'supervised', '{}', ?, ?)", p, db.now(), db.now());
+  db.run("INSERT INTO tasks (id, project_id, title, state, created_at, updated_at) VALUES ('task_restart', ?, 't', 'active', ?, ?)", p, db.now(), db.now());
+  const a = agent(p, 'task_restart');
+  u.recordTurnUsage(row(a), mu(30_000_000, 0, 0)); // the session's running total so far
+  const before = u.taskTokens('task_restart');
+  const t = u.newWorkTracker();
+  const c = u.noteCall(t, 'm1', { input_tokens: 10, cache_creation_input_tokens: 500_000, cache_read_input_tokens: 1_900_000, output_tokens: 300 })!;
+  assert.equal(c.sent, 500_310, 'a call sends its input, cache writes and output');
+  const r = u.recordCallWork(row(a), null, c, { tier: null, who: 'builder', task: 'task_restart' });
+  // The running total restarted (lower than the last seen) at 34M: only what the calls sent counts.
+  u.recordTurnUsage(row(a), mu(34_000_000, 0, 0), null, 'builder', { row: r, context: 2_400_000, sent: c.sent });
+  assert.equal(u.taskTokens('task_restart') - before, 500_310);
+  // A turn with no calls seen and a restarted total records nothing.
+  u.recordTurnUsage(row(a), mu(33_000_000, 0, 0), null, 'builder', { sent: 0 });
+  assert.equal(u.taskTokens('task_restart') - before, 500_310);
+});
+
+test('the repair migration brings phantom rows down to what their calls sent, and is safe to run twice', () => {
+  const p = db.newId('pr');
+  db.run("INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?, 'p', '/nonexistent', 'Build', 'supervised', '{}', ?, ?)", p, db.now(), db.now());
+  const a = agent(p, null);
+  const ins = (tokens: number, wi: number | null, wo: number | null, resent: number | null, context: number | null) =>
+    Number(db.run("INSERT INTO token_usage (project_id, agent_id, tokens, at, who, work_in, work_out, resent, context) VALUES (?, ?, ?, ?, 'director', ?, ?, ?, ?)", p, a, tokens, db.now(), wi, wo, resent, context).lastInsertRowid);
+  const phantom = ins(34_701_450, 5_564, 305, 2_421_950, 488_209);
+  const noCalls = ins(34_734_936, 0, 0, null, null);
+  const fine = ins(5_195, 2_883, 399, 1_466_853, 491_362);
+  for (let i = 0; i < 2; i++) db.repairPhantomUsage();
+  const tok = (id: number) => Number(db.get('SELECT tokens FROM token_usage WHERE id = ?', id)!.tokens);
+  assert.equal(tok(phantom), 5_564 + 305 + 488_209, 'its work and one re-write of its context');
+  assert.equal(tok(noCalls), 0);
+  assert.equal(tok(fine), 5_195, 'a normal row is left alone');
+});

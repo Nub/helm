@@ -1,7 +1,7 @@
 import { SCRATCH } from './testenv.ts';
 // The batch clerk (batchclerk.ts): a finished builder batch starts the full checks; a pass with "Move branch release"
 // moves the branch and (Helm's own project) files one Update Helm request, replaced by the next batch's; a failure
-// wakes the director and moves nothing; Stopped does nothing. `node --test server/batchclerk.test.ts`.
+// files one Routine fix task at the top of the queue (the same failure adds to it), wakes no one and moves nothing; Stopped does nothing. `node --test server/batchclerk.test.ts`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -45,10 +45,11 @@ function finish(projectId: string, count: number) {
   });
 }
 let failing = false;
+let failOutput = 'Error: 2 tests failed';
 const ran: string[] = [];
 pc.setRunCommand(async (command) => {
   ran.push(command);
-  return failing ? { code: 1, output: 'Error: 2 tests failed' } : { code: 0, output: 'ok' };
+  return failing ? { code: 1, output: failOutput } : { code: 0, output: 'ok' };
 });
 // The checks and the step after them run in the background: wait until nothing has changed for a while.
 const settle = async () => {
@@ -57,6 +58,11 @@ const settle = async () => {
     if (!db.get("SELECT 1 AS x FROM check_runs WHERE status = 'running'")) break;
   }
   await new Promise((r) => setTimeout(r, 100));
+};
+// Wait for an expected state instead of a fixed time; the timeout is generous for a loaded machine.
+const waitFor = async (cond: () => unknown, ms = 20000) => {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
 };
 const inbound = (agentId: string) => db.all("SELECT data FROM events WHERE agent_id = ? AND kind = 'inbound' ORDER BY id", agentId).map((e) => String(JSON.parse(e.data).text ?? ''));
 const updateRequests = (projectId: string) => db.all("SELECT * FROM inbox WHERE project_id = ? AND title = 'Update Helm' ORDER BY created_at, id", projectId);
@@ -93,8 +99,9 @@ test("Helm's own project: release by default; a pass moves it and files one Upda
     const before = inbound(director.id).length;
     const first = finish(project.id, 2);
     await b.batchNote(project);
-    await settle();
     const c1 = git(repo, 'rev-parse', 'HEAD');
+    await waitFor(() => branchAt(repo, 'release') === c1 && updateRequests(project.id).length === 1);
+    await settle();
     assert.equal(branchAt(repo, 'release'), c1);
     assert.equal(git(repo, 'symbolic-ref', '--short', 'HEAD'), 'master', 'the checked-out branch stays');
     let reqs = updateRequests(project.id);
@@ -106,6 +113,7 @@ test("Helm's own project: release by default; a pass moves it and files one Upda
     const c2 = commit(repo, 'two');
     const second = finish(project.id, 1);
     await b.batchNote(project);
+    await waitFor(() => branchAt(repo, 'release') === c2 && updateRequests(project.id).length === 2);
     await settle();
     assert.equal(branchAt(repo, 'release'), c2);
     reqs = updateRequests(project.id);
@@ -120,10 +128,26 @@ test("Helm's own project: release by default; a pass moves it and files one Upda
   }
 });
 
-test('a failure wakes the director with the failure and moves nothing', async () => {
+test('a failure files one Routine fix task at the top, wakes no one, moves nothing; the same failure adds to it', async () => {
   const { project, repo, director } = setup();
   setSetting(project.id, 'after_checks', 'release');
+  // A good run first, so the failure names the tasks since.
+  await b.batchNote(project);
   finish(project.id, 1);
+  await b.batchNote(project);
+  await settle();
+  const good = branchAt(repo, 'release');
+  assert.ok(good);
+  const other = tasks.createTask(project.id, { title: 'Queued work', state: 'waiting', origin: 'director', description: 'x' } as any, USER);
+  // A task that changes src/feature.ts, finished after the good run.
+  writeFileSync(join(repo, 'feature.ts'), 'x\n');
+  git(repo, 'add', '.');
+  const [done] = finish(project.id, 1);
+  db.run('UPDATE tasks SET finished_at = ? WHERE id = ?', db.now() + 10, done);
+  git(repo, 'commit', '-qm', `feature (${done})`);
+  // Helm starts a builder for the fix task (it fails to start Claude here); only a checks note would be the director's turn.
+  const checksNotes = () => inbound(director.id).filter((t) => t.includes('kind="checks"')).length;
+  failOutput = '▶ widgets\n  ✖ widgets render (3.2ms)\n✖ server/widgets.test.ts (40ms)\ntest at server/widgets.test.ts:12:1\nError: 1 test failed';
   failing = true;
   try {
     await b.batchNote(project);
@@ -131,11 +155,47 @@ test('a failure wakes the director with the failure and moves nothing', async ()
   } finally {
     failing = false;
   }
-  assert.equal(branchAt(repo, 'release'), null);
-  const note = inbound(director.id).find((t) => t.includes('kind="checks"'));
-  assert.ok(note);
-  assert.match(note!, /Checks failed on [0-9a-f]{7} at "tests"/);
+  assert.equal(branchAt(repo, 'release'), good, 'a failure moves nothing');
+  assert.equal(checksNotes(), 0, 'a failure wakes no one');
+  const fixes = db.all("SELECT * FROM tasks WHERE project_id = ? AND title LIKE 'Fix failing check%'", project.id);
+  assert.equal(fixes.length, 1);
+  const fix = fixes[0];
+  assert.equal(fix.title, 'Fix failing check "tests": widgets render');
+  assert.ok(['scheduled', 'active'].includes(fix.state), fix.state); // Scheduled, and Helm may already have started its builder
+  assert.equal(fix.tier, 'routine');
+  assert.match(fix.check_how, /"tests" passes: tests/);
+  assert.match(fix.description, /Error: 1 test failed/);
+  assert.match(fix.description, /failed on the main line at [0-9a-f]{7}/);
+  assert.ok(fix.description.includes(`[[${done}]]`), fix.description);
+  assert.deepEqual(JSON.parse(fix.touches), ['server/widgets.test.ts', 'feature.ts']);
+  const queue = db.all(`SELECT id FROM tasks WHERE project_id = ? AND kind = 'task' AND state NOT IN ('done','dropped') ${tasks.QUEUE_ORDER}`, project.id);
+  assert.equal(queue[0].id, fix.id, 'top of the queue');
+  assert.ok(queue.some((q) => q.id === other.id));
+  const rec = db.get("SELECT body FROM journal WHERE project_id = ? AND title LIKE 'Batch:%' ORDER BY id DESC LIMIT 1", project.id)!;
+  assert.ok(rec.body.includes(`Helm filed [[${fix.id}]] at the top of the queue`), rec.body);
   assert.equal(updateRequests(project.id).length, 0);
+  // The same failure on a later commit: added to the open fix task, not filed again.
+  commit(repo, 'three');
+  finish(project.id, 1);
+  failing = true;
+  try {
+    await b.batchNote(project);
+    await settle();
+  } finally {
+    failing = false;
+    failOutput = 'Error: 2 tests failed';
+  }
+  assert.equal(db.all("SELECT 1 FROM tasks WHERE project_id = ? AND title LIKE 'Fix failing check%'", project.id).length, 1);
+  assert.ok(db.get("SELECT 1 AS x FROM task_messages WHERE task_id = ? AND body LIKE 'It failed again on%'", fix.id));
+  assert.equal(checksNotes(), 0);
+});
+
+test('the failing test and its file, from the runners\' reports', async () => {
+  const { failingTest } = await import('./batchclerk.ts');
+  assert.deepEqual(failingTest('✖ server/a.test.ts (3ms)\n  ✖ a thing breaks (1ms)\ntest at server/a.test.ts:1:1'), { test: 'a thing breaks', file: 'server/a.test.ts' });
+  assert.deepEqual(failingTest('not ok 3 - parses dates\n# at tests/dates.js'), { test: 'parses dates', file: 'tests/dates.js' });
+  assert.deepEqual(failingTest('test util::parse ... FAILED'), { test: 'util::parse', file: '' });
+  assert.deepEqual(failingTest('Error: 2 tests failed'), { test: '', file: '' });
 });
 
 test('a project that is Stopped: no checks, nothing moved', async () => {

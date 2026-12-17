@@ -11,6 +11,8 @@ import { openFrame, openViewer } from './viewer';
 import type { ViewerItem } from './viewer';
 import { when } from './time';
 import { MultiCompare } from './multicompare';
+import { VersionBrowser } from './versions';
+import type { VersionItem } from './versions';
 
 /**
  * Dashboards (server/dashboards.ts, dashrules.ts): pages of tiles agents keep current. The user describes a dashboard
@@ -738,6 +740,20 @@ function TableView({ v, compact }: { v: any; compact: boolean }) {
 
 // ---------- full screen ----------
 
+/** A tile's history entry as a version: its image (an image tile's, a compare tile's first), else its value. */
+function tileVersion(h: TileHistoryEntry): VersionItem {
+  const im = h.data?.file ? h.data : Array.isArray(h.data?.images) ? h.data.images[0] : null;
+  const v = h.data?.value;
+  return {
+    key: h.id,
+    at: h.at,
+    commit: h.commit,
+    taskId: h.task_id,
+    image: im?.file ? { src: fileUrl(im.file), width: im.width, height: im.height } : null,
+    thumb: typeof v === 'number' || typeof v === 'string' ? `${v}${h.data?.unit ? ` ${h.data.unit}` : ''}` : undefined,
+  };
+}
+
 function TileFull({ t, onClose }: { t: Tile; onClose: () => void }) {
   const { data: full } = useLive<Tile>(`/api/tiles/${t.id}`, (m) => m.type === 'project');
   const tile = full ?? t;
@@ -783,14 +799,8 @@ function TileFull({ t, onClose }: { t: Tile; onClose: () => void }) {
         {tile.expensive && <Tag>expensive: refreshed when the director asks</Tag>}
       </div>
       {tile.caption && <Markdown className="muted small" text={tile.caption} />}
-      {shown && (
-        <p className="small dash-old">
-          Showing the data as of <code>{short(shown.commit)}</code>, {when(shown.at)}.{' '}
-          <button className="linkish" onClick={() => setPick(null)}>
-            Back to now
-          </button>
-        </p>
-      )}
+      {(() => {
+        const body = (
       <div className={`dash-full-body kind-${tile.kind}`}>
         {tile.kind === 'image' && (shown?.data ?? tile.data) ? (
           <button className="dash-img-open" onClick={() => openImage(shown?.id)} aria-label="Open zoomable, with its history">
@@ -807,38 +817,20 @@ function TileFull({ t, onClose }: { t: Tile; onClose: () => void }) {
           <TileContent t={tile} data={shown?.data} />
         )}
       </div>
+        );
+        // Its history in the version browser (versions.tsx): the filmstrip, stepping, and two compared on the slider.
+        if (hist.length < 2) return body;
+        const at = pick === null ? hist.length - 1 : Math.max(0, hist.findIndex((h) => h.id === pick));
+        return (
+          <VersionBrowser items={hist.map(tileVersion)} at={at} onAt={(i) => setPick(i === hist.length - 1 ? null : hist[i].id)}>
+            {body}
+          </VersionBrowser>
+        );
+      })()}
       {trend && (
         <>
           <h3 className="dash-sub">Trend</h3>
           <Chart spec={trend} />
-        </>
-      )}
-      {tile.kind === 'image' && images().length > 1 && (
-        <>
-          <h3 className="dash-sub">History</h3>
-          <div className="dash-hist-strip">
-            {hist.filter((h) => h.data?.file).slice().reverse().map((h) => (
-              <button key={h.id} onClick={() => openImage(h.id)} aria-label={`As of ${short(h.commit)}, ${when(h.at)}`}>
-                <img src={fileUrl(h.data.file)} alt="" loading="lazy" />
-                <span className="small muted">{short(h.commit)} · {when(h.at)}</span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-      {tile.kind !== 'image' && tile.kind !== 'number' && hist.length > 1 && (
-        <>
-          <h3 className="dash-sub">History</h3>
-          <ul className="dash-hist-list">
-            {hist.slice().reverse().map((h, i) => (
-              <li key={h.id}>
-                <button className={`linkish ${(pick ?? hist[hist.length - 1].id) === h.id ? 'on' : ''}`} onClick={() => setPick(i === 0 ? null : h.id)}>
-                  <code>{short(h.commit) ?? '—'}</code> {when(h.at)}
-                  {i === 0 ? ' (now)' : ''}
-                </button>
-              </li>
-            ))}
-          </ul>
         </>
       )}
       <div className="dash-full-actions">

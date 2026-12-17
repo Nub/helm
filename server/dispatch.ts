@@ -5,12 +5,14 @@ import { addJournal, getAgent, getProject, projectStructure, setTaskLine, touchP
 import { addTaskMessage, getTask, setTaskState, setTaskSummary, taskRef } from './tasks.ts';
 import { getChoice } from './settings.ts';
 import { DEFAULT_REASON } from './tiers.ts';
+import { builderBackend, startedOn } from './gptbuilder.ts';
 import { openBlockers } from './waits.ts';
 import { markRelatedGiven } from './related.ts';
 import { isStopped } from './projectmode.ts';
 import { diskLevel } from './disk.ts';
-import { BATCH_SIZE, BUILDER_AREA, BUILDER_PROMPT, batchNote, builderTaskDone, isBuilder, isRisky, noteSkipped, pendingBatch, queueHeld, startableScheduled } from './builder.ts';
+import { BATCH_SIZE, BUILDER_AREA, BUILDER_PROMPT, batchNote, builderTaskDone, isBuilder, noteSkipped, pendingBatch, queueHeld, startableScheduled } from './builder.ts';
 import { openSubagents, pathsOf, pathsOverlap } from './subagents.ts';
+import { strictUnlinked } from './specadherence.ts';
 import { workerBrief } from './freshworker.ts';
 import type { Role } from './structure.ts';
 
@@ -69,8 +71,7 @@ export const BUILDER_RULES = [
 
 /** The first message of a fresh builder: who it is, the task's brief and the rules. */
 export function builderBrief(t: Row, name: string): string {
-  const review = isRisky(t) ? '\n- This task is marked for review: request_review before you merge, and merge only once it is accepted.' : '';
-  return `You are ${name}. Helm started you for ${taskRef(t)}.\n\n${workerBrief(t, BUILDER_RULES + review)}`;
+  return `You are ${name}. Helm started you for ${taskRef(t)}.\n\n${workerBrief(t, BUILDER_RULES)}`;
 }
 
 /** The stock builder role, when a project's structure has none (an old one). */
@@ -85,21 +86,38 @@ function runningTasks(projectId: string): Row[] {
   );
 }
 
+type Overlap = { alone: 'self' } | { alone: 'other'; other: Row } | { other: Row; mine: string; theirs: string };
+
+/** What keeps `t` from starting beside the running tasks, or null (see overlapRefusal). */
+function overlapOf(t: Row, running: Row[]): Overlap | null {
+  if (!running.length) return null;
+  const mine = pathsOf(t);
+  if (!mine.length) return { alone: 'self' };
+  for (const o of running) {
+    const theirs = pathsOf(o);
+    if (!theirs.length) return { alone: 'other', other: o };
+    for (const p of mine) {
+      const q = theirs.find((x) => pathsOverlap(p, x));
+      if (q) return { other: o, mine: p, theirs: q };
+    }
+  }
+  return null;
+}
+
+/** "src/a.ts", or "crates/*\/check/** (theirs: crates/x/check/a.sh)" when the two paths differ. */
+const pairText = (o: { mine: string; theirs: string }) => (o.mine === o.theirs ? o.mine : `${o.mine} (theirs: ${o.theirs})`);
+
 /**
  * Why `t` cannot start beside the running tasks now, or null. Shared Spec entries do not make two tasks overlap:
  * only the files they touch. A task with no usable paths runs alone, and nothing starts beside one.
  */
 export function overlapRefusal(t: Row, running: Row[]): string | null {
-  if (!running.length) return null;
-  const mine = pathsOf(t);
-  if (!mine.length) return `${taskRef(t)} names no files, so it runs alone: it waits until no builder runs.`;
-  for (const o of running) {
-    const theirs = pathsOf(o);
-    if (!theirs.length) return `${taskRef(o)} names no files and runs alone: ${taskRef(t)} waits for it.`;
-    const hit = mine.find((p) => theirs.some((q) => pathsOverlap(p, q)));
-    if (hit) return `${taskRef(t)} and ${taskRef(o)} both touch ${hit}: it waits.`;
+  const o = overlapOf(t, running);
+  if (!o) return null;
+  if ('alone' in o) {
+    return o.alone === 'self' ? `${taskRef(t)} names no files, so it runs alone: it waits until no builder runs.` : `${taskRef(o.other)} names no files and runs alone: ${taskRef(t)} waits for it.`;
   }
-  return null;
+  return `${taskRef(t)} and ${taskRef(o.other)} both touch ${pairText(o)}: it waits.`;
 }
 
 /** Active tasks with nobody on them (no driver): started by the user or the director, waiting for a builder. */
@@ -112,46 +130,102 @@ export async function startBuilder(project: Row, t: Row): Promise<Row> {
   const director = rootAgent(project);
   const structure = projectStructure(project);
   const role = structure.roles.find((r) => r.id === BUILDER_AREA) ?? stockBuilder();
+  // Claude, or GPT when the task or project chose it or Claude is out of usage (gptbuilder.ts).
+  const pick = builderBackend(project.id, t);
+  const backend = pick.backend ?? 'claude';
   const agent = tx(() => {
     const name = builderName(project.id);
     const id = newId('ag');
     run(
-      "INSERT INTO agents (id, project_id, parent_id, role_id, name, model, task, status, created_at, updated_at, task_id, per_task) VALUES (?,?,?,?,?,?,?,'idle',?,?,?,1)",
-      id, project.id, director.id, role.id, name, role.model, '', now(), now(), t.id,
+      "INSERT INTO agents (id, project_id, parent_id, role_id, name, model, task, status, created_at, updated_at, task_id, per_task, backend) VALUES (?,?,?,?,?,?,?,'idle',?,?,?,1,?)",
+      id, project.id, director.id, role.id, name, backend === 'gpt' ? 'gpt' : role.model, '', now(), now(), t.id, backend === 'gpt' ? 'gpt' : null,
     );
     run('UPDATE tasks SET driver_agent_id = ?, updated_at = ? WHERE id = ?', id, now(), t.id);
     run("UPDATE tasks SET tier = COALESCE(tier, 'skilled'), tier_reason = CASE WHEN tier IS NULL THEN ? ELSE tier_reason END WHERE id = ?", DEFAULT_REASON, t.id);
     const cur = getTask(t.id)!;
-    if (cur.state !== 'active') setTaskState(cur, 'active', HELM, `${name} started on it`);
-    else addTaskMessage(cur, HELM, `${name} started on it.`, 'state');
+    const on = startedOn(backend, pick.why);
+    if (cur.state !== 'active') setTaskState(cur, 'active', HELM, `${name} started on it${on}`);
+    else addTaskMessage(cur, HELM, `${name} started on it${on}.`, 'state');
     // Its brief carries the related past work (related.ts): not again with its first message.
     markRelatedGiven(id, t.id);
     const brief = builderBrief(getTask(t.id)!, name);
     run('UPDATE agents SET task = ? WHERE id = ?', brief.slice(0, 20000), id);
     return getAgent(id)!;
   });
-  addJournal(project.id, director.id, 'status', `Helm started ${agent.name} on ${t.title}`.slice(0, 160), `[[${t.id}]]`);
+  addJournal(project.id, director.id, 'status', `Helm started ${agent.name}${backend === 'gpt' ? ' (GPT)' : ''} on ${t.title}`.slice(0, 160), `[[${t.id}]]`);
   touchProject(project.id);
   await sendToAgent(agent.id, String(agent.task), { kind: 'system', name: 'Helm' });
   return agent;
 }
 
-/** The tasks that would start now, in order (without starting them): for the dispatcher and its tests. */
-export function plan(projectId: string): Row[] {
+/** Why a task that could start does not, as the task page says it (parallelHint) and list_tasks' "waits:" line. */
+export type Wait = { hint: string; line: string };
+
+/**
+ * One pass of the dispatcher (without starting anything): the tasks that would start now, in order, and for every
+ * Scheduled task (and started one with nobody on it) that would not, why: the project's mode or the disk, what it
+ * waits for, Strict adherence, files a running or starting task also touches, or builders at once reached.
+ */
+export function schedule(projectId: string): { start: Row[]; waits: Map<string, Wait> } {
+  const start: Row[] = [];
+  const waits = new Map<string, Wait>();
   const project = getProject(projectId);
-  if (!project || project.archived || isStopped(projectId) || diskLevel() === 'critical') return [];
+  if (!project || project.archived) return { start, waits };
+  const queued = all("SELECT * FROM tasks WHERE project_id = ? AND kind = 'task' AND ((state = 'scheduled') OR (state = 'active' AND driver_agent_id IS NULL))", projectId);
+  const held = isStopped(projectId) ? 'the project is stopped' : diskLevel() === 'critical' ? 'the disk is nearly full' : null;
+  if (held) {
+    for (const t of queued) waits.set(t.id, { hint: `Held: ${held}.`, line: held });
+    return { start, waits };
+  }
+  const queueHold = queueHeld(project);
+  for (const t of queued) {
+    const blockers = openBlockers(t.id);
+    if (blockers.length) {
+      const refs = blockers.map((b) => `[[${b.id}]]`).join(', ');
+      waits.set(t.id, { hint: `Stays in the queue: it waits for ${refs}.`, line: `waits for ${refs}` });
+    } else if (t.state === 'scheduled' && queueHold) waits.set(t.id, { hint: `Held: ${queueHold}.`, line: queueHold });
+    else if (t.state === 'scheduled' && strictUnlinked(t)) waits.set(t.id, { hint: 'Skipped: Spec adherence is Strict and it links no Spec entry.', line: 'Spec adherence is Strict and it links no Spec entry' });
+  }
   const running = runningTasks(projectId);
-  let free = buildersAtOnce(projectId) - busyBuilders(projectId).length;
-  const out: Row[] = [];
-  const candidates = [...startedUnmanned(projectId), ...(queueHeld(project) ? [] : startableScheduled(projectId))];
+  const atOnce = buildersAtOnce(projectId);
+  let free = atOnce - busyBuilders(projectId).length;
+  const candidates = [...startedUnmanned(projectId), ...(queueHold ? [] : startableScheduled(projectId))];
+  // A task that names no files waits for the running builders to finish; nothing after it in the queue starts
+  // meanwhile, or new work beside the running tasks would keep it from ever starting.
+  let alone: Row | null = null;
   for (const t of candidates) {
-    if (free <= 0) break;
-    if (overlapRefusal(t, [...running, ...out])) continue;
-    out.push(t);
+    if (alone) {
+      waits.set(t.id, { hint: `Waits: [[${alone.id}]] names no files and starts first, alone.`, line: `[[${alone.id}]] names no files and starts first, alone` });
+      continue;
+    }
+    // Claude and GPT both out of usage (gptbuilder.ts; only when GPT is signed in and in play): it waits for a reset.
+    const pick = builderBackend(projectId, t);
+    if (!pick.backend) {
+      waits.set(t.id, { hint: `Waits: ${pick.why}.`, line: pick.why });
+      continue;
+    }
+    const o = overlapOf(t, [...running, ...start]);
+    if (o) {
+      if (!('alone' in o)) waits.set(t.id, { hint: `Waits: [[${o.other.id}]] also touches ${pairText(o)}.`, line: `[[${o.other.id}]] also touches ${pairText(o)}` });
+      else if (o.alone === 'self') {
+        waits.set(t.id, { hint: 'Runs alone: no files named, so it starts once no builder runs. Add touches.', line: 'it names no files, so it runs alone once no builder runs (add touches)' });
+        alone = t;
+      }
+      else waits.set(t.id, { hint: `Waits: [[${o.other.id}]] names no files and runs alone.`, line: `[[${o.other.id}]] names no files and runs alone` });
+      continue;
+    }
+    if (free <= 0) {
+      waits.set(t.id, { hint: 'Starts when a builder slot frees.', line: `builders at once (${atOnce}) reached: starts when a builder frees` });
+      continue;
+    }
+    start.push(t);
     free--;
   }
-  return out;
+  return { start, waits };
 }
+
+/** The tasks that would start now, in order (without starting them): for the dispatcher and its tests. */
+export const plan = (projectId: string): Row[] => schedule(projectId).start;
 
 const busy = new Set<string>();
 const again = new Set<string>();
@@ -262,19 +336,13 @@ export function stopDispatch() {
 }
 
 /**
- * The task page's line for a Scheduled task: whether a builder starts on it as soon as one is free, or why it waits
- * (another task's files, a builder running a task with no files, its own missing files). Null when it does not apply.
+ * The task page's line for a Scheduled task, or an Active one with nobody on it: whether a builder starts on it as soon as one is free, or why it waits
+ * (schedule: the same reason list_tasks gives). Null when it does not apply.
  */
 export function parallelHint(t: Row): string | null {
-  if (t.kind !== 'task' || t.state !== 'scheduled') return null;
-  if (openBlockers(t.id).length) return 'Stays in the queue: it waits for another task.';
-  const why = overlapRefusal(t, runningTasks(t.project_id));
-  if (!why) return busyBuilders(t.project_id).length >= buildersAtOnce(t.project_id) ? 'Starts when a builder slot frees.' : 'Starts with its own builder.';
-  const touch = /both touch (.+): it waits/.exec(why);
-  if (touch) {
-    const other = [...why.matchAll(/\[\[([a-z]+_[0-9a-f]+)\]\]/g)].map((m) => m[1]).find((id) => id !== t.id);
-    return `Waits: ${other ? `[[${other}]]` : 'a running task'} also touches ${touch[1]}.`;
-  }
-  if (/names no files, so it runs alone/.test(why)) return 'Runs alone: no files named. Add touches.';
-  return why.replace(taskRef(t), 'It');
+  if (t.kind !== 'task') return null;
+  if (t.state === 'scheduled') return schedule(t.project_id).waits.get(t.id)?.hint ?? 'Starts with its own builder.';
+  if (t.state !== 'active' || t.driver_agent_id) return null;
+  const w = schedule(t.project_id).waits.get(t.id)?.hint;
+  return `No builder on it yet. ${w ?? 'Helm starts one on its next pass.'}`;
 }

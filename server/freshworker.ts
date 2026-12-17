@@ -5,6 +5,9 @@ import { linkedEntries } from './specadherence.ts';
 import { knowledgeForSubagent } from './knowledge.ts';
 import { relatedBlock } from './related.ts';
 import { attachmentPath, taskAttachments } from './attachments.ts';
+import { briefTerms } from './glossary.ts';
+import { briefTools } from './projecttools.ts';
+import { startHere } from './starthere.ts';
 
 /**
  * The brief Helm assembles for a fresh builder started for one task (dispatch.ts): it stands alone, since the builder
@@ -13,7 +16,7 @@ import { attachmentPath, taskAttachments } from './attachments.ts';
  */
 
 /** Knowledge in a worker's brief: the notes most relevant to the task, within this many characters. */
-export const BRIEF_KNOWLEDGE = 2000;
+export const BRIEF_KNOWLEDGE = 3000;
 
 /** What every worker is told besides its task. */
 export const WORKER_RULES = [
@@ -44,7 +47,7 @@ function specLines(t: Row): string[] {
 
 /**
  * A worker's brief for a task, between BRIEF_START and BRIEF_END: its description (Features, Done when), what it
- * touches, the Spec entries it implements, attachments, related past work, the relevant knowledge notes, the check,
+ * touches, where to start reading (starthere.ts), the Spec entries it implements, attachments, the glossary terms it uses, the project tools that match it, related past work, the relevant knowledge notes, the check,
  * and the standing rules.
  */
 export function workerBrief(t: Row, rules = WORKER_RULES): string {
@@ -57,8 +60,11 @@ export function workerBrief(t: Row, rules = WORKER_RULES): string {
     `Task ${t.id}: ${t.title}`,
     t.description?.trim() || '(No description: work from the title.)',
     touches.length ? `Touches: ${touches.join(', ')}` : '',
+    startHere(t),
     spec.length ? `Spec entries it implements:\n${spec.join('\n')}` : '',
     files.length ? `Attached:\n${files.join('\n')}` : '',
+    briefTerms(t),
+    briefTools(t),
     relatedBlock(t),
     knowledge,
     `Check: ${t.check_how?.trim() || 'none named; pick the narrowest one that shows it works, run it and say which.'}`,

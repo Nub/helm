@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useLive } from './api';
+import { usePages, useLive, withEarlier } from './api';
 import type { Preview, ProjectState } from './api';
 import { PreviewThumb } from './preview';
 import { Chips, ago, href, openPreview } from './ui';
+import { LoadMore } from './pager';
 
 /**
  * The Gallery (a project's page, and a section of the global Home for all projects): every preview's latest version,
@@ -110,20 +111,31 @@ function Tile({ p, fresh, showProject }: { p: GalleryItem; fresh: boolean; showP
 /** A project's Gallery page (#/p/<id>/gallery). */
 export function GalleryPage({ s }: { s: ProjectState }) {
   const titles = useMemo(() => new Map([...s.tasks, ...s.discussions].map((t) => [t.id, t.title] as const)), [s.tasks, s.discussions]);
-  const items = useMemo(() => s.previews.map((p) => ({ ...p, project_id: s.project.id, task_title: p.task_id ? (titles.get(p.task_id) ?? null) : null })), [s.previews, titles, s.project.id]);
+  // The state holds the newest previews; earlier ones load as the page scrolls (server/pages.ts).
+  const pages = usePages<Preview>(`/api/projects/${s.project.id}/previews`, 'previews', s.cursors?.previews);
+  const all = useMemo(() => withEarlier(s.previews, pages.items), [s.previews, pages.items]);
+  const items = useMemo(() => all.map((p) => ({ ...p, project_id: s.project.id, task_title: p.task_id ? (titles.get(p.task_id) ?? null) : null })), [all, titles, s.project.id]);
   const tasks = useMemo(() => [...titles].map(([id, title]) => ({ id, title })), [titles]);
   return (
     <section className="gallery-page">
       <h1 className="page-title">Gallery</h1>
       <Gallery items={items} scope={s.project.id} tasks={tasks} />
+      <LoadMore more={pages.more} busy={pages.busy} error={pages.error} left={(s.counts?.previews ?? 0) - all.length} auto />
     </section>
   );
 }
 
 /** The global Home's Gallery section: the latest previews across every project (/api/gallery). */
 export function GlobalGallery() {
-  const { data } = useLive<{ items: GalleryItem[] }>('/api/gallery', (m) => m.type === 'project' || m.type === 'projects');
+  const { data } = useLive<{ items: GalleryItem[]; cursor?: string | null }>('/api/gallery', (m) => m.type === 'project' || m.type === 'projects');
+  const pages = usePages<GalleryItem>('/api/gallery', 'items', data?.cursor);
+  const items = useMemo(() => withEarlier(data?.items ?? [], pages.items), [data, pages.items]);
   if (!data) return null;
-  return <Gallery items={data.items} scope="all" showProject />;
+  return (
+    <>
+      <Gallery items={items} scope="all" showProject />
+      <LoadMore more={pages.more} busy={pages.busy} error={pages.error} auto />
+    </>
+  );
 }
 

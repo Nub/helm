@@ -118,6 +118,33 @@ test('builders at once, a task with no files runs alone, waits_for and the hold 
   assert.equal(task(held.id).state, 'scheduled');
 });
 
+test('globs that cannot match one path start side by side; list_tasks says why each Scheduled task waits', async () => {
+  const { project, director, s, task: mk } = setup('4');
+  const check = mk('Checks', ['crates/*/check/**']);
+  const render = mk('Renderer', ['crates/bl_render/src/**']);
+  const script = mk('Render check', ['crates/bl_render/check/x.sh']);
+  assert.deepEqual(d.plan(project.id).map((t) => t.id), [check.id, render.id], 'disjoint globs start together; the overlapping one waits');
+  const later = mk('Later', ['docs/later.md']);
+  const first = mk('First', ['docs/first.md']);
+  assert.equal(setWaits(later.id, [first.id]), null);
+  setSetting(project.id, 'builders_at_once', '2');
+  const { waits } = d.schedule(project.id);
+  assert.match(waits.get(script.id)!.line, new RegExp(`\\[\\[${check.id}\\]\\] also touches crates/bl_render/check/x\\.sh \\(theirs: crates/\\*/check/\\*\\*\\)`));
+  assert.match(waits.get(first.id)!.line, /builders at once \(2\) reached/);
+  assert.equal(waits.get(later.id)!.line, `waits for [[${first.id}]]`);
+  const tools = helmTools(director.id, runtime.runtimeApi, toolAccess(s, director.role_id, null));
+  const r: any = await tools.find((x: any) => x.name === 'list_tasks')!.handler({}, {});
+  const text = r.content[0].text as string;
+  assert.match(text, new RegExp(`Render check \\(\\[\\[${script.id}\\]\\][^\\n]*\\n(   .*\\n)*   waits: \\[\\[${check.id}\\]\\] also touches`));
+  assert.match(text, /waits: builders at once \(2\) reached/);
+  // Started side by side.
+  setSetting(project.id, 'builders_at_once', '4');
+  await d.dispatchProject(project.id);
+  assert.deepEqual([check, render, script, first].map((t) => task(t.id).state), ['active', 'active', 'scheduled', 'active']);
+  db.run("UPDATE projects SET mode = 'stopped' WHERE id = ?", project.id);
+  assert.equal(d.schedule(project.id).waits.get(script.id)!.line, 'the project is stopped');
+});
+
 test('a batch record when nothing is left running or queued; the batch clerk follows', async () => {
   const { project, task: mk } = setup('2');
   const x = mk('X', ['x.ts']);
@@ -132,13 +159,19 @@ test('a batch record when nothing is left running or queued; the batch clerk fol
   assert.match(rec[0].body, /^The queue is empty\./);
 });
 
-test('a task marked for review says so in its brief', async () => {
-  const { project, task: mk } = setup();
-  const t = mk('Change the update path', ['nix/live-update.sh'], 'scheduled', { risky: 1 });
+test('a task marked for review before reviews were removed lands on its check: no review in its brief or tools, done with no review request', async () => {
+  const { project, director, task: mk, s } = setup();
+  const t = mk('Change the update path', ['nix/live-update.sh'], 'scheduled');
   db.run('UPDATE tasks SET risky = 1 WHERE id = ?', t.id);
   const [a] = await d.dispatchProject(project.id);
   await settle();
-  assert.match(inbound(a.id)[0], /marked for review: request_review before you merge/);
+  assert.doesNotMatch(inbound(a.id)[0], /review/i);
+  const names = helmTools(a.id, runtime.runtimeApi, toolAccess(s, 'builder', director.id)).map((x: any) => x.name);
+  assert.ok(names.includes('ask_manager') && !names.includes('request_review'), names.join(' '));
+  await d.builderDone(agent(a.id), 'Update path changed; npm test passes.');
+  assert.equal(task(t.id).state, 'done');
+  assert.equal(db.all('SELECT 1 FROM consults WHERE task_id = ?', t.id).length, 0, 'no review request filed');
+  assert.ok(!inbound(director.id).some((m) => /review-request|request_review/.test(m)), 'nothing reached the director');
 });
 
 test('the standing Builder finishes its Active task, gets no new one and is closed; idle area agents are closed', async () => {
@@ -185,12 +218,12 @@ test('telemetry: ran_fresh is 1 for a fresh builder, 0 for the standing Builder;
   const f = mk('Fresh one', ['f.ts']);
   await d.dispatchProject(project.id);
   const fb = agent(task(f.id).driver_agent_id);
-  db.run('INSERT INTO token_usage (project_id, agent_id, task_id, who, tokens, tier, at) VALUES (?,?,?,?,?,?,?)', project.id, fb.id, f.id, 'builder', 1000, 'skilled', db.now());
+  db.run('INSERT INTO token_usage (project_id, agent_id, task_id, who, tokens, tier, at, work_in, work_out) VALUES (?,?,?,?,?,?,?,?,0)', project.id, fb.id, f.id, 'builder', 1000, 'skilled', db.now(), 1000);
   await d.builderDone(fb, 'Done.');
   const standing = runtime.createAgent(project, director, s.roles.find((r) => r.id === 'builder')!, 'Builder', 'Hold the queue.');
   const o = mk('Old one', ['o.ts'], 'active', { driver_agent_id: standing.id });
   db.run('UPDATE agents SET task_id = ? WHERE id = ?', o.id, standing.id);
-  db.run('INSERT INTO token_usage (project_id, agent_id, task_id, who, tokens, tier, at) VALUES (?,?,?,?,?,?,?)', project.id, standing.id, o.id, 'builder', 5000, 'skilled', db.now());
+  db.run('INSERT INTO token_usage (project_id, agent_id, task_id, who, tokens, tier, at, work_in, work_out) VALUES (?,?,?,?,?,?,?,?,0)', project.id, standing.id, o.id, 'builder', 5000, 'skilled', db.now(), 5000);
   await d.builderDone(agent(standing.id), 'Done.');
   recordTaskTelemetry(f.id, true);
   recordTaskTelemetry(o.id, true);
@@ -204,7 +237,7 @@ test('telemetry: ran_fresh is 1 for a fresh builder, 0 for the standing Builder;
 test('spawn_agent, quick helpers, take_task and the team tools are gone; the structure holds only the director and the builder', () => {
   const s = structure.defaultStructure();
   assert.deepEqual(s.roles.map((r) => r.id), ['director', 'builder']);
-  const gone = ['spawn_agent', 'quick_job', 'answer_helper', 'take_task', 'finish_task', 'get_structure', 'update_structure'];
+  const gone = ['spawn_agent', 'quick_job', 'answer_helper', 'take_task', 'finish_task', 'get_structure', 'update_structure', 'request_review'];
   for (const [role, parent] of [['director', null], ['builder', 'ag_x']] as const) {
     const names = listHelmTools(s, role, parent).map((t) => t.name);
     for (const g of gone) assert.ok(!names.includes(g), `${role} has no ${g}`);
@@ -212,6 +245,41 @@ test('spawn_agent, quick helpers, take_task and the team tools are gone; the str
   const directorNames = listHelmTools(s, 'director', null).map((t) => t.name);
   for (const keep of ['create_task', 'message_agent', 'close_agent', 'list_agents']) assert.ok(directorNames.includes(keep), keep);
   const builderNames = listHelmTools(s, 'builder', 'ag_x').map((t) => t.name);
-  for (const keep of ['complete_task', 'ask_manager', 'request_review', 'note_knowledge']) assert.ok(builderNames.includes(keep), keep);
+  for (const keep of ['complete_task', 'ask_manager', 'note_knowledge']) assert.ok(builderNames.includes(keep), keep);
   void b;
+});
+
+test('a task with no touches cannot be made Scheduled or Active by a tool; an Active task with no builder says why; one that runs alone is not starved', async () => {
+  const { project, director, s, task: mk } = setup('2');
+  const tools = helmTools(director.id, runtime.runtimeApi, toolAccess(s, director.role_id, null));
+  const call = (name: string, input: any) => tools.find((x: any) => x.name === name)!.handler(input, {}) as Promise<any>;
+  const desc = '## Features\n- Tidy\n\n## Done when\n1. Tidy';
+  for (const state of ['scheduled', 'active']) {
+    const r = await call('create_task', { title: `Clean up ${state}`, description: desc, state, check: 'npm test' });
+    assert.ok(r.isError, `${state} with no touches is refused`);
+    assert.match(r.content[0].text, /lists what it touches: pass touches/);
+  }
+  const planned = mk('Clean up later', null, 'waiting');
+  const r = await call('update_task', { task: planned.id, state: 'active' });
+  assert.ok(r.isError);
+  assert.match(r.content[0].text, /pass touches/);
+  assert.equal(task(planned.id).state, 'waiting');
+  // Started anyway (the user's Start): the page says why nobody is on it, and work queued after it waits for it.
+  const run1 = mk('Running', ['a.ts']);
+  await d.dispatchProject(project.id);
+  assert.equal(task(run1.id).state, 'active');
+  db.run("UPDATE tasks SET state = 'active', started_at = ? WHERE id = ?", db.now(), planned.id);
+  const later = mk('Later', ['b.ts']);
+  await d.dispatchProject(project.id);
+  assert.equal(task(planned.id).driver_agent_id, null);
+  assert.equal(task(later.id).state, 'scheduled', 'not started beside the running task ahead of the one that runs alone');
+  assert.match(d.parallelHint(task(planned.id))!, /^No builder on it yet\. Runs alone: no files named/);
+  assert.match(d.parallelHint(task(later.id))!, /names no files and starts first, alone/);
+  const list: any = await call('list_tasks', {});
+  assert.match(list.content[0].text, /waits: it names no files, so it runs alone once no builder runs/);
+  // The running builder finishes: the lone task starts, alone.
+  await d.builderDone(agent(task(run1.id).driver_agent_id!), 'Done.');
+  assert.ok(task(planned.id).driver_agent_id, 'a builder started on it');
+  assert.equal(task(later.id).state, 'scheduled');
+  assert.equal(d.parallelHint(task(planned.id)), null);
 });

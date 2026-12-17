@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { bindAgentOps, closeAgent, dispatchWork, interruptAgent, liveAgentIds, onLiveChange, resolvePermission, restartForProjects, sendToAgent } from './agents.ts';
+import { bindAgentOps, closeAgent, dispatchWork, interruptAgent, liveAgentIds, onLiveChange, pokeAgent, resolvePermission, restartForProjects, sendToAgent } from './agents.ts';
 import type { AgentOps } from './agents.ts';
 import { getAttachment } from './attachments.ts';
 import { bus } from './bus.ts';
@@ -17,6 +17,7 @@ import type { Role } from './role.ts';
 import { addEvent, getAgent, getProject } from './store.ts';
 import { teamDetails } from './teamview.ts';
 import { pollSource } from './reports.ts';
+import { cancelToolRunNow, startToolRunNow, stopProjectToolRunsNow } from './projecttoolsrun.ts';
 import { SKEW_EPOCH } from './skew.ts';
 
 /**
@@ -116,7 +117,7 @@ export function workingAgents(live: Set<string>): number {
 }
 
 /** The ops this runner does. A command with another op is left queued for a newer runner (never claimed). */
-const KNOWN_OPS = ['team-details', 'send', 'close', 'interrupt', 'restart-projects', 'resolve', 'notify', 'poll-source', 'dispatch'];
+const KNOWN_OPS = ['team-details', 'send', 'close', 'interrupt', 'poke', 'restart-projects', 'resolve', 'notify', 'poll-source', 'dispatch', 'tool-run', 'tool-cancel', 'tool-stop'];
 
 async function execute(c: Command): Promise<'done' | { result: unknown }> {
   const a = JSON.parse(c.args || '{}');
@@ -140,6 +141,9 @@ async function execute(c: Command): Promise<'done' | { result: unknown }> {
     case 'interrupt':
       await interruptAgent(a.agentId);
       return 'done';
+    case 'poke':
+      await pokeAgent(a.agentId, a.note, !!a.restart);
+      return 'done';
     case 'restart-projects':
       restartForProjects(a.projectIds);
       return 'done';
@@ -156,6 +160,16 @@ async function execute(c: Command): Promise<'done' | { result: unknown }> {
     // "Check now" on a report source: the poll and the note to the director belong to the runner's report timers.
     case 'poll-source':
       pollSource(a.sourceId);
+      return 'done';
+    // Run on a command tool's card (projecttoolsjob.ts, loaded by runner-main.ts).
+    case 'tool-run':
+      startToolRunNow(Number(a.runId));
+      return 'done';
+    case 'tool-cancel':
+      cancelToolRunNow(Number(a.runId));
+      return 'done';
+    case 'tool-stop':
+      stopProjectToolRunsNow(String(a.projectId));
       return 'done';
     default:
       throw new Error(`unknown op ${c.op}`);
@@ -330,7 +344,7 @@ function enqueue(op: string, args: unknown): number {
 }
 
 /** Hand the runner an operation that belongs to it (web service only), e.g. polling a report source now. */
-export function runnerCommand(op: 'poll-source', args: unknown) {
+export function runnerCommand(op: 'poll-source' | 'tool-run', args: unknown) {
   enqueue(op, args);
 }
 
@@ -459,6 +473,9 @@ export function startWebLink(): () => void {
     },
     async interrupt(agentId) {
       enqueue('interrupt', { agentId });
+    },
+    async poke(agentId, note, restart = false) {
+      enqueue('poke', { agentId, note, restart });
     },
     restartForProjects(projectIds) {
       if (projectIds.length) enqueue('restart-projects', { projectIds });

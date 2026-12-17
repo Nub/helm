@@ -113,7 +113,7 @@ test('PowerShell scripts: Windows PowerShell 5.1 syntax only; no path outside th
     hw.psWrapper(host, 'game', keep),
     hw.psPrep({ root: '~/.helm-work', pslug: 'game', ws, slot: true, wrapper: 'x', setup: 'y', caches: [] }),
     hw.psPrep({ root: '~/.helm-work', pslug: 'game', ws: '~/.helm-work/game/build-1', slot: false, wrapper: 'x', setup: 'y', caches: [] }),
-    hw.psUnpack('~/.helm-work', ws, true, keep), hw.psUnpack('~/.helm-work', ws, false), hw.psRemove('~/.helm-work', ws), hw.psStale('~/.helm-work'), hw.psSizes([ws]), hw.psPack('~/.helm-work', ws, ['out/a.txt']),
+    hw.psUnpack('~/.helm-work', ws, true), hw.psUnpack('~/.helm-work', ws, false), hw.psSlotReset('~/.helm-work', ws, keep), hw.psRemove('~/.helm-work', ws), hw.psStale('~/.helm-work'), hw.psSizes([ws]), hw.psPack('~/.helm-work', ws, ['out/a.txt']),
   ];
   for (const s of scripts) {
     // PowerShell 7 only: ?? and ?. , pipeline chains (&& ||), ternaries, $IsWindows; and nothing that follows links when deleting.
@@ -123,12 +123,21 @@ test('PowerShell scripts: Windows PowerShell 5.1 syntax only; no path outside th
   // The script is sent encoded: no shell on the way parses it, and long ones go on stdin.
   const short = hw.remoteCommand(host, 'Write-Output 1', true);
   assert.match(short.command, /^powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [A-Za-z0-9+/=]+$/);
-  assert.equal(Buffer.from(short.command.split(' ').pop()!, 'base64').toString('utf16le'), 'Write-Output 1');
+  const decoded = Buffer.from(short.command.split(' ').pop()!, 'base64').toString('utf16le');
+  assert.ok(decoded.startsWith(hw.psWatchdog(hw.TRANSPORT_MS)) && decoded.endsWith('Write-Output 1'), 'the watchdog, then the script');
+  assert.match(hw.psWatchdog(90_000), /Wait-Process -Id \$HelmP -Timeout 90 /);
+  // The data scripts go on the command line: tar.exe reads stdin itself (no PowerShell copy), within cmd.exe's 8191 characters.
+  for (const slot of [true, false]) {
+    const u = hw.psUnpack('~/.helm-work', ws, slot);
+    assert.match(u, /& tar -x (-m )?-f - -C/);
+    assert.doesNotMatch(u, /OpenStandardInput|CopyTo/);
+    assert.ok(hw.remoteCommand(host, u, true).command.length < 8000, 'within cmd.exe\'s 8191 characters');
+  }
   const long = hw.remoteCommand(host, scripts[1], false);
   assert.equal(long.stdin, scripts[1]);
-  assert.ok(long.command.length < 1000, 'within cmd.exe\'s 8191 characters');
+  assert.ok(long.command.length < 2000, 'within cmd.exe\'s 8191 characters');
   // Removal and the walk refuse at the link: InRoot fails on a reparse point; RemoveTree deletes links as themselves.
-  assert.match(scripts[5], /InRoot \$RR 'game\/slot' \$false/);
+  assert.match(scripts[6], /InRoot \$RR 'game\/slot' \$false/);
   assert.match(scripts[0], /\$e\.Clear\(\)/);
 });
 
@@ -138,4 +147,38 @@ test('kept build folders: plain paths inside the code, with an optional variable
   assert.ok('error' in hostFields({ work_keep: '../escape' }, { id: 'h', name: 'h', is_local: 0 }));
   assert.ok('error' in hostFields({ platform: 'beos' }, { id: 'h', name: 'h', is_local: 0 }));
   assert.ok('fields' in hostFields({ platform: 'windows', work_keep: 'CARGO_TARGET_DIR=target' }, { id: 'h', name: 'h', is_local: 0 }));
+});
+
+test('a stuck transfer fails at its stall or timeout, and what it started is stopped', async () => {
+  const { PassThrough } = await import('node:stream');
+  const { mkdtempSync, readFileSync: read, rmSync: rm } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join: pj } = await import('node:path');
+  const t = hw.sshTransport();
+  const here = { id: 'h', name: 'here', is_local: 1 };
+  const tmp = mkdtempSync(pj(tmpdir(), 'helm-stuck-'));
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const nap = 'sl' + 'eep 300';
+  // Data that never comes: nothing moves, so the stall stops it.
+  let t0 = Date.now();
+  const stalled = await t(here, `${nap} & echo $! > ${tmp}/a; cat > /dev/null`, new PassThrough(), null, { stallMs: 300 });
+  assert.equal(stalled.code, 124);
+  assert.match(stalled.err, /stalled/);
+  assert.ok(Date.now() - t0 < 5000);
+  // A script that never ends: the timeout stops it.
+  t0 = Date.now();
+  const hung = await t(here, `${nap} & echo $! > ${tmp}/b; wait`, null, null, { timeoutMs: 300 });
+  assert.equal(hung.code, 124);
+  assert.match(hung.err, /timed out/);
+  assert.ok(Date.now() - t0 < 5000);
+  await new Promise((r) => setTimeout(r, 200));
+  for (const f of ['a', 'b']) assert.equal(alive(Number(read(pj(tmp, f), 'utf8'))), false, `${f}: its child was stopped too`);
+  rm(tmp, { recursive: true, force: true });
 });

@@ -107,6 +107,11 @@ Helm's port (or listed in `HELM_LAN_ALLOWED_HOSTS`), and not cross-site (`Origin
 writes). Anything else falls back to the passphrase. Anyone on the network can then drive agents that run commands
 as Helm's user: use it only on a network you trust. The rules and the threat each one stops are in `server/lan.ts`.
 
+**Behind a sign-in gate** (`HELM_TRUST_PROXY_SIGNIN`, set by the NixOS module's `nginx.signedInBy`) there is no
+passphrase: the only ways in are a request that passed the gate and, if it is on, the local network above; anything
+else gets 401, and the login page points to the gate. Without a gate (the default) the passphrase is how you sign in.
+The passphrase stays in `config.json` either way, so turning the gate off brings it back.
+
 ## NixOS
 
 `flake.nix` exposes `packages.<system>.default` (x86_64-linux, aarch64-linux) and `nixosModules.default`.
@@ -129,6 +134,24 @@ It runs as a system service as that user, with data in `~/.helm` by default. Opt
 `lanAllowedHosts`, and for the proxy `nginx.signedInBy` (trust a sign-in gate in `nginx.locationExtraConfig`),
 `nginx.useACMEHost`, `nginx.extraConfig` and `nginx.locationExtraConfig`. The proxy streams `/api/stream`
 unbuffered and limits `/api/login` to 5 a minute per address.
+
+### Memory
+
+When agents' builds run the machine out of memory, the builds are what gets killed. Every agent's Claude process and
+everything it runs (and every command Helm runs for an agent) starts with `oom_score_adj` 800; the runner and the
+dashboard start at -500, keep running after an OOM kill inside their unit (`OOMPolicy=continue`) and restart after any
+other end, a userspace killer's SIGTERM (earlyoom) to Helm itself included. The runner unit is capped by
+`memoryHigh` (default `"65%"` of RAM) and `memoryMax` (`"75%"`); `null` removes a cap. `memoryMax` counts RAM only:
+with a large or zram swap, set `memorySwapMax` too. An agent whose command was killed for memory is told so, with a
+hint to retry with fewer parallel jobs. Within the unit the runner keeps `runnerMemoryLow` (default `"2G"`) for itself:
+the unit is delegated, the runner runs in `<unit>/runner` with that as `memory.low` and everything it starts in
+`<unit>/agents`, so builds at the cap are reclaimed and swapped before the runner, and messages to agents are not held
+up while it pages back in.
+
+earlyoom picks by `oom_score`, which includes these adjustments. To make it pick compilers first and spare system
+processes, add:
+
+    services.earlyoom.extraArgs = [ "--prefer" "^(cc1plus|cc1|rustc|ld|lld|cargo)$" "--avoid" "^(systemd|sshd|nix-daemon)$" ];
 
 ### Live update
 

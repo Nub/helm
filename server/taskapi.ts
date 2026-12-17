@@ -1,10 +1,12 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { markSeen, peerView } from './crossproject.ts';
 import { parallelHint } from './dispatch.ts';
+import { setTaskBackend } from './gptbuilder.ts';
 import { buildsForTask } from './testbuilds.ts';
 import { CONSOLIDATE_ASK, applyConsolidation, consolidationDiscussion, consolidationView, declineConsolidation, getConsolidation } from './merge.ts';
 import { taskScope } from './tilescope.ts';
 import { runningCommands } from './commands.ts';
+import { taskQueue } from './hosts.ts';
 import { all, get, now, run, tx } from './db.ts';
 const clock = now;
 import type { Row } from './db.ts';
@@ -13,8 +15,8 @@ import { bindAttachments, pendingAttachments } from './attachments.ts';
 import { dispatchWork, rootAgent, sendToAgent, tellDirector } from './agents.ts';
 import { onTaskDecision, taskSpec } from './spec.ts';
 import { getProject, touchProject } from './store.ts';
-import { anotherTaskFrom, canMakeAnotherTask, cannotBecomeDiscussion, concludeDiscussion, createDiscussion, makeTaskFromDiscussion, discussionToTask, listDiscussions, reopenDiscussion, settleDiscussion, taskToDiscussion } from './discussions.ts';
-import { OPEN_TASK_STATES, QUEUE_ORDER, STATE_LABEL, USER, addTaskMessage, createTask, getTask, isDiscussion, moveTask, setTaskState, taskDetail, taskRef, unfiledNeed } from './tasks.ts';
+import { anotherTaskFrom, canMakeAnotherTask, cannotBecomeDiscussion, concludeDiscussion, createDiscussion, makeTaskFromDiscussion, discussionToTask, listDiscussions, peerThreads, reopenDiscussion, settleDiscussion, taskToDiscussion } from './discussions.ts';
+import { OPEN_TASK_STATES, QUEUE_ORDER, STATE_LABEL, THREAD_PAGE, USER, addTaskMessage, createTask, cursorText, getTask, isDiscussion, moveTask, parseCursor, setTaskState, taskDetail, taskRef, timelineItem, timelinePage, timelineVersion } from './tasks.ts';
 import type { Move } from './tasks.ts';
 import { batchDiscussions } from './discrevisit.ts';
 import { specMessageExtras, startTaskSpecDiscussion } from './specdiscuss.ts';
@@ -25,6 +27,7 @@ import { partsView } from './taskparts.ts';
 import { boundaries } from './sessions.ts';
 import { orderPins, pinItems, relabel, unpin } from './pins.ts';
 import { contextBlock } from './chatcontext.ts';
+import { groupByTopic } from './vecsearch.ts';
 import type { Viewing } from './chatcontext.ts';
 import { holdsNewWork } from './projectmode.ts';
 import { ACTIONS, modeWords, queuePlace, taskAction } from './taskactions.ts';
@@ -32,20 +35,41 @@ import { setBell } from './bell.ts';
 import { setWaits } from './waits.ts';
 import { KINDS, headline, taskTime, topSentence } from './tasktime.ts';
 import { userTier } from './workrules.ts';
-import { projectTimeline } from './timeline.ts';
+import { projectTimeline, timelineTaskDetail } from './timeline.ts';
+import { pokeTask } from './watchdog.ts';
 
 
 function bad(reply: FastifyReply, message: string, code = 400) {
   return reply.code(code).send({ error: message });
 }
 
+/** A task, or the task it was merged into (merge.ts), as GET /api/tasks/:id shows it. */
+function keptTask(id: string) {
+  let t = getTask(id);
+  for (let i = 0; i < 8 && t?.merged_into; i++) t = getTask(t.merged_into) ?? t;
+  return t;
+}
+
 export function registerTaskApi(app: FastifyInstance) {
-  // The Work page's Timeline, throughput and flow (timeline.ts): tasks of the last `days` (1 to 90) and every open one.
+  // The project Home's timeline, throughput and flow (timeline.ts projectTimeline), a page at a time. First page: tasks
+  // that ended in the last `days` (1 to 90), every open one, markers, the charts' numbers (`tz`: the browser's IANA
+  // zone, for its days) and a `version`. Older page (`before`: the `from` of what the page has): what ended in the
+  // `days` before it. `metric`: a number tile id, or 'none'.
   app.get('/api/projects/:id/timeline', async (req, reply) => {
     const project = getProject((req.params as any).id);
     if (!project) return bad(reply, 'No such project', 404);
-    const days = Math.min(90, Math.max(1, Number((req.query as any)?.days) || 28));
-    return projectTimeline(project.id, days);
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const days = Math.min(90, Math.max(1, Number(q.days) || 28));
+    const before = q.before != null && q.before !== '' && Number.isFinite(Number(q.before)) ? Number(q.before) : null;
+    const metric = typeof q.metric === 'string' && q.metric ? q.metric : null;
+    const tz = typeof q.tz === 'string' && q.tz.length < 64 ? q.tz : 'UTC';
+    return projectTimeline(project.id, days, undefined, metric, { before, tz });
+  });
+  // An opened timeline tile's previews (at most 6) and status summary.
+  app.get('/api/projects/:id/timeline/tasks/:task', async (req, reply) => {
+    const { id, task } = req.params as { id: string; task: string };
+    const detail = timelineTaskDetail(id, task);
+    return detail ?? bad(reply, 'No such task', 404);
   });
 
   // Where a task's time went (tasktime.ts): kept for a finished task, computed for an open one.
@@ -88,14 +112,35 @@ export function registerTaskApi(app: FastifyInstance) {
     return bad(reply, 'apply or decline', 404);
   });
 
+  // A task and the newest `limit` (default 30) items of its history; older ones come from /timeline below.
   app.get('/api/tasks/:id', async (req, reply) => {
-    const detail = taskDetail((req.params as any).id);
+    const detail = taskDetail((req.params as any).id, Number((req.query as any)?.limit) || THREAD_PAGE);
     if (!detail) return bad(reply, 'No such task', 404);
     // The user opened a thread with another project: its replies are read (crossproject.ts).
     markSeen(detail.task.id);
-    // Session and away boundaries across the task's life, for dividers in its history.
+    // Session and away boundaries across the task's whole life, for dividers in its history.
     const periods = boundaries(detail.task.project_id, detail.task.created_at, detail.timeline.length ? Math.max(clock(), detail.timeline[detail.timeline.length - 1].ts) : clock());
-    return { ...detail, reports: reportsForTask(detail.task.id), spec: taskSpec(detail.task.id), references: detail.task.kind === 'task' ? taskReferences(detail.task) : null, parallel: parallelHint(detail.task), status: detail.task.kind === 'task' ? taskStatus(detail.task) : null, parts: detail.task.kind === 'task' ? partsView(detail.task.id) : [], periods, now: clock(), commands: runningCommands(detail.task.id), dashboards: taskScope(detail.task.id), dashboard: get('SELECT id, title, state FROM dashboards WHERE task_id = ?', detail.task.id) ?? null, test_builds: buildsForTask(detail.task.id), peer: peerView(detail.task.id) };
+    return { ...detail, reports: reportsForTask(detail.task.id), spec: taskSpec(detail.task.id), references: detail.task.kind === 'task' ? taskReferences(detail.task) : null, parallel: parallelHint(detail.task), status: detail.task.kind === 'task' ? taskStatus(detail.task) : null, parts: detail.task.kind === 'task' ? partsView(detail.task.id) : [], periods, now: clock(), commands: runningCommands(detail.task.id), queue: taskQueue(detail.task.id), dashboards: taskScope(detail.task.id), dashboard: get('SELECT id, title, state FROM dashboards WHERE task_id = ?', detail.task.id) ?? null, test_builds: buildsForTask(detail.task.id), peer: peerView(detail.task.id) };
+  });
+
+  // Older items of a task's history: the `limit` (default 30) before the cursor `before` (a task page's
+  // timeline_cursor, or this endpoint's `cursor`), oldest first. `cursor` is null once nothing older is left.
+  app.get('/api/tasks/:id/timeline', async (req, reply) => {
+    const t = keptTask((req.params as any).id);
+    if (!t) return bad(reply, 'No such task', 404);
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const before = parseCursor(q.before);
+    if (q.before != null && !before) return bad(reply, 'before: a cursor from timeline_cursor');
+    const page = timelinePage(t.id, before, Number(q.limit) || THREAD_PAGE);
+    return { items: page.items, cursor: cursorText(page.cursor), total: page.total, version: timelineVersion(t, page.total) };
+  });
+
+  // One whole item of a task's history (a page cuts long texts: `truncated`, `full` is this path).
+  app.get('/api/tasks/:id/item/:key', async (req, reply) => {
+    const { id, key } = req.params as { id: string; key: string };
+    const t = keptTask(id);
+    const item = t && (timelineItem(t.id, key) ?? (t.id !== id ? timelineItem(id, key) : null));
+    return item ? { item } : bad(reply, 'No such item', 404);
   });
 
   /**
@@ -150,16 +195,6 @@ export function registerTaskApi(app: FastifyInstance) {
     return { ok: true };
   });
 
-  /** The task menu's "Review before it lands" (builder.ts isRisky): the user marks a task for review, or unmarks it. */
-  app.post('/api/tasks/:id/review', async (req, reply) => {
-    const task = getTask((req.params as any).id);
-    if (!task || task.kind !== 'task') return bad(reply, 'No such task', 404);
-    const on = !!(req.body as any)?.on;
-    run('UPDATE tasks SET risky = ?, updated_at = ? WHERE id = ?', on ? 1 : 0, now(), task.id);
-    addTaskMessage(task, { author: 'system', name: 'Helm' }, on ? 'You marked it for review: it is reviewed before it lands.' : 'You took off its review: it lands without one.', 'state');
-    return { ok: true };
-  });
-
   /** The task page's tier picker (workrules.ts userTier): the user's tier, pinned; the agent on it takes it next turn. */
   app.post('/api/tasks/:id/tier', async (req, reply) => {
     const task = getTask((req.params as any).id);
@@ -168,24 +203,25 @@ export function registerTaskApi(app: FastifyInstance) {
     return err ? bad(reply, err) : { ok: true };
   });
 
+  // The model its builders run on (gptbuilder.ts): GPT, Claude, or null for the project's builder model.
+  app.post('/api/tasks/:id/model', async (req, reply) => {
+    const task = getTask((req.params as any).id);
+    if (!task || task.kind !== 'task') return bad(reply, 'No such task', 404);
+    const err = setTaskBackend(task, (req.body as any)?.model ?? null, (t, text) => addTaskMessage(t, USER, text, 'state'));
+    if (err) return bad(reply, err);
+    touchProject(task.project_id);
+    return { ok: true };
+  });
+
   /** Reorder. Quiet: the director reads the queue when it next picks up work. */
-  /**
-   * The row's "Ask the director what it needs": a task says it needs the user but nothing is filed (tasks.ts
-   * unfiledNeed). The director is told to file it as a request, or to correct the task if nothing is needed.
-   */
-  app.post('/api/tasks/:id/ask-needs', async (req, reply) => {
+
+  // Poke: stop the turn of the agent on an Active task and resume it with a note; restart ends its process first
+  // (watchdog.ts pokeTask; the runner does it through the agents facade).
+  app.post('/api/tasks/:id/poke', async (req, reply) => {
     const task = getTask((req.params as any).id);
     if (!task) return bad(reply, 'No such task', 404);
-    const flag = unfiledNeed(task, Number(get("SELECT COUNT(*) AS n FROM inbox WHERE task_id = ? AND status = 'open'", task.id)?.n ?? 0));
-    if (!flag.waiting_on_user_without_request) return bad(reply, 'This task has an open request, or no longer says it needs you.', 409);
-    addTaskMessage(task, USER, 'Asked the director what this task needs from me: it says it needs me, but nothing was filed.', 'state');
-    await tellDirector(
-      task.project_id,
-      `The user asked what ${taskRef(task)} needs from them. It says it needs the user ("${flag.unfiled_need}") but no request is open on it, so nothing shows under Needs response. ` +
-        'If the user must do or decide something, file it now with ask_user on this task (kind "action" with exact steps for something to do outside Helm), or set needs_from_user with update_task. ' +
-        'If nothing is needed, correct the status summary with update_task and say so in its thread with task_post.',
-    );
-    touchProject(task.project_id);
+    const err = await pokeTask(task, !!(req.body as any)?.restart);
+    if (err) return bad(reply, err, 409);
     return { ok: true };
   });
 
@@ -234,7 +270,25 @@ export function registerTaskApi(app: FastifyInstance) {
     const project = getProject((req.params as any).id);
     if (!project) return bad(reply, 'No such project', 404);
     const q = req.query as { q?: string; state?: string };
+    // From other projects: cross-project threads, kept out of the Discussions list.
+    if (q.state === 'peer' && !q.q) return { discussions: peerThreads(project.id) };
     return { discussions: listDiscussions(project.id, { q: q.q, state: q.state }) };
+  });
+
+  const TOPIC_ITEMS = 300;
+  // Discussions or tasks grouped by topic (vecsearch.ts groupByTopic, from the vectors the runner made): the project's
+  // latest TOPIC_ITEMS that are not archived (discussions) or not closed (tasks). Items not embedded yet go under Other.
+  app.get('/api/projects/:id/topics', async (req, reply) => {
+    const project = getProject((req.params as any).id);
+    if (!project) return bad(reply, 'No such project', 404);
+    const kind = (req.query as { kind?: string }).kind === 'task' ? 'task' : 'discussion';
+    const rows = all(
+      kind === 'task'
+        ? "SELECT id, title FROM tasks WHERE project_id = ? AND kind = 'task' AND requests_agent_id IS NULL AND state NOT IN ('done', 'dropped') ORDER BY updated_at DESC LIMIT ?"
+        : "SELECT id, title FROM tasks WHERE project_id = ? AND kind = 'discussion' AND requests_agent_id IS NULL AND system_thread IS NULL AND state != 'archived' ORDER BY updated_at DESC LIMIT ?",
+      project.id, TOPIC_ITEMS,
+    ).map((r) => ({ id: String(r.id), title: String(r.title) }));
+    return { topics: groupByTopic('task', rows) };
   });
 
   /** Many discussions at once, or one from its page: mark stale, archive, close (with its proposed conclusion, else "Closed in bulk") or reopen. */
@@ -424,18 +478,18 @@ export function registerTaskApi(app: FastifyInstance) {
     const text = String((req.body as any)?.text ?? '').trim();
     const files = pendingAttachments(task.project_id, (req.body as any)?.attachments);
     if ('error' in files) return bad(reply, files.error);
-    // Interject (one control, in place of Interrupt and Interject): on an active task it stops the work (the task is
-    // paused) and the director re-evaluates with the message; with no message it just stops. On any other task a
-    // message is an ordinary reply, and Send beside Interject is a question that leaves the work running.
+    // Interject on an active task: the director takes the message ahead of what it was doing, and the work keeps
+    // running. Only an explicit `pause: true` (the user's own Pause toggle) also pauses it; an interjection or a chat
+    // message never pauses a task by itself. On any other task a message is an ordinary reply.
     const b = (req.body ?? {}) as Record<string, any>;
     const interject = !!b.interject && !isDiscussion(task) && task.state === 'active';
-    if (interject && !text && !files.rows.length) {
+    const pause = interject && b.pause === true;
+    if (pause && !text && !files.rows.length) {
       const res = await taskAction(task, 'interrupt');
       if (res.error) return bad(reply, res.error);
       return { ok: true, interject: true, paused: true };
     }
     if (!text && !files.rows.length) return bad(reply, 'Empty message');
-    const pause = interject;
     if (pause) {
       setTaskState(task, 'paused', USER, 'paused with an interjection, to read before the work goes on');
       onTaskDecision(task, 'interrupt');

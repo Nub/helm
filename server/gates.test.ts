@@ -55,7 +55,7 @@ function setup() {
   return { id, project, director, builder, work, toolEvent, asBuilder: caller(builder.id, 'builder', director.role_id), asDirector: caller(director.id, director.role_id, null) };
 }
 
-const DONE = { summary: 'Done.', nothing_to_record: true };
+const DONE = { summary: 'Done.', nothing_learned: true };
 
 test('complete_task is refused until the named check has run on the task; then it goes', async () => {
   const { builder, work, toolEvent, asBuilder } = setup();
@@ -124,6 +124,20 @@ test('every Done when item is ticked or explained in unmet before complete_task 
   assert.equal((await asBuilder('complete_task', { ...DONE, unmet: [{ item: 3, why: ' ' }] })).error, true);
   const r3 = await asBuilder('complete_task', { ...DONE, unmet: [{ item: 3, why: 'No benchmark machine here; filed as a follow-up.' }] });
   assert.equal(r3.error, false, r3.text);
+});
+
+test('complete_task with met ticks the Done when items and finishes in one call', async () => {
+  const { work, asBuilder } = setup();
+  const t = work({ description: 'Do it.\n\n## Done when\n- one\n- two' });
+  const bad = await asBuilder('complete_task', { ...DONE, met: [1, 9] });
+  assert.equal(bad.error, true);
+  const r1 = await asBuilder('complete_task', { ...DONE, met: [1] });
+  assert.equal(r1.error, true);
+  assert.match(r1.text, /2\. two/);
+  assert.match(r1.text, /met/);
+  const r2 = await asBuilder('complete_task', { ...DONE, met: [1, 2] });
+  assert.equal(r2.error, false, r2.text);
+  assert.deepEqual(JSON.parse(tasks.getTask(t.id)!.done_when_ticks), [1, 2]);
 });
 
 test('an error got past on the task needs a knowledge note, or no_note_why', async () => {
@@ -210,4 +224,18 @@ test('an agent that never reports shows a line from its current tool, and progre
   plain.work({});
   await plain.asBuilder('worklist_set', { items: [{ text: 'a', state: 'done' }, { text: 'b' }] });
   assert.equal(agentView(db.get('SELECT * FROM agents WHERE id = ?', plain.builder.id)!).progress, 50);
+});
+
+test("complete_task's first refusal lists every gate still missing, not one per call", async () => {
+  const { id, builder, work, asBuilder } = setup();
+  const t = work({ check_how: 'Run `npm run typecheck`.', description: 'x\n\n## Done when\n1. It works.\n2. It is fast.' });
+  const { SUBAGENT_ROLE } = await import('./subagents.ts');
+  db.run("INSERT INTO agents (id, project_id, parent_id, role_id, name, model, status, task_id, created_at, updated_at) VALUES (?,?,?,?,'Sub','m','working',?,?,?)", db.newId('ag'), id, builder.id, SUBAGENT_ROLE, t.id, db.now(), db.now());
+  const r = await asBuilder('complete_task', DONE);
+  assert.equal(r.error, true);
+  assert.match(r.text, /^Not completed yet\. Before you finish:\n1\. Run its check: `npm run typecheck`/);
+  assert.match(r.text, /\n2\. "Done when" items not ticked: 1\. It works\.; 2\. It is fast\./);
+  assert.match(r.text, /\n3\. 1 subagent\(s\) still work on this task/);
+  assert.equal(gates.finishRefusal([null, 'Not completed yet: a decision left the Spec unchanged.', 'Not completed yet.\n1. Rule a.\n2. Rule b.']), 'Not completed yet. Before you finish:\n1. A decision left the Spec unchanged.\n2. Rule a.\n3. Rule b.');
+  assert.equal(gates.finishRefusal([null, '']), null);
 });

@@ -27,7 +27,7 @@ export function byUrgency<T extends NeedsRow>(list: T[]): T[] {
 export const answerRequest = (id: string, body: { choice?: string; text?: string; dismiss?: boolean; attachments?: string[]; all?: boolean; perform?: boolean }) => api(`/api/requests/${id}/answer`, { body });
 
 /** Labels of a request's inline action (server: reqactions.ts). */
-const ACT_LABEL: Record<string, string> = { approve_task: 'Approve', start_task: 'Start now', resume_task: 'Resume', update_helm: 'Update now', restart_agents: 'Restart agents now', cut_release: 'Cut release', publish_release: 'Publish', spec_create: 'Build a Spec', install_tool: 'Install' };
+const ACT_LABEL: Record<string, string> = { approve_task: 'Approve', start_task: 'Start now', resume_task: 'Resume', update_helm: 'Update now', restart_agents: 'Restart agents now', cut_release: 'Cut release', publish_release: 'Publish', spec_create: 'Build a Spec', install_tool: 'Install', deep_tier: 'Approve' };
 /**
  * A request's inline action, if any: `button` is its own primary button (tapping sends perform and Helm does it);
  * `option` is the option it rides on (choosing that option does it), which is then the primary answer.

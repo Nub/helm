@@ -14,8 +14,8 @@ import type { Box, PinchStart, View } from './zoom';
  *
  * The shared view is kept independent of pane size: a zoom factor over "fitted" and the point of the frame at the
  * pane's centre, in the frame's natural pixels. Each pane turns it into its own View (zoom.ts) to draw and to apply a
- * gesture, then back. Images are drawn at one scale from the top left of a frame as big as the largest of them, so a
- * size difference shows as a gap and nothing is stretched.
+ * gesture, then back. The frame is the largest image's size; every image is drawn at the full frame size, so a smaller one is
+ * scaled up to fill it (stretched when its aspect differs) and all stay aligned pixel for pixel.
  */
 export type CompareImage = { label: string; src: string; width?: number | null; height?: number | null; caption?: string };
 
@@ -60,7 +60,7 @@ export function MultiCompare({
   const sizes = useSizes(images);
   const known = sizes.every((s) => s !== undefined);
   const good = sizes.filter((s): s is Size => !!s);
-  const frame: Size = good.length ? { w: Math.max(...good.map((s) => s.w)), h: Math.max(...good.map((s) => s.h)) } : { w: 4, h: 3 };
+  const frame: Size = good.length ? good.reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a)) : { w: 4, h: 3 };
   const distinct = [...new Set(good.map((s) => `${s.w}×${s.h}`))];
 
   const [chosen, setChosen] = useState<Mode | null>(null);
@@ -147,7 +147,7 @@ export function MultiCompare({
 
       {known && distinct.length > 1 && (
         <p className="muted small mc-note" role="note">
-          Sizes differ ({distinct.join(', ')}): drawn at one scale from the top left, not stretched.
+          Sizes differ ({distinct.join(', ')}): the smaller one is scaled up to fill the frame.
         </p>
       )}
 
@@ -160,7 +160,7 @@ export function MultiCompare({
                 {onAnnotate && <AnnotateButton className="small" onClick={() => onAnnotate(i)} />}
               </figcaption>
               <Pane {...pane} style={fitStyle} label={im.label} ready={known}>
-                {(st) => <Layer style={st} images={[im]} sizes={[sizes[i]]} />}
+                {(st) => <Layer frame={frame} style={st} images={[im]} sizes={[sizes[i]]} />}
               </Pane>
               {!compact && im.caption && <Markdown className="small" text={im.caption} />}
             </figure>
@@ -202,9 +202,9 @@ export function MultiCompare({
           >
             {(st) => (
               <>
-                <Layer style={st} images={[images[b]]} sizes={[sizes[b]]} />
+                <Layer frame={frame} style={st} images={[images[b]]} sizes={[sizes[b]]} />
                 <div className="mc-clip" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }}>
-                  <Layer style={st} images={[images[a]]} sizes={[sizes[a]]} />
+                  <Layer frame={frame} style={st} images={[images[a]]} sizes={[sizes[a]]} />
                 </div>
               </>
             )}
@@ -224,7 +224,7 @@ export function MultiCompare({
             focusable
             extra={<span className="media-label split-label left mc-tag mc-tag-wide">{images[cur].label}</span>}
           >
-            {(st) => <Layer style={st} images={images} sizes={sizes} only={cur} />}
+            {(st) => <Layer frame={frame} style={st} images={images} sizes={sizes} only={cur} />}
           </Pane>
         </>
       )}
@@ -373,14 +373,14 @@ function DiffCanvas({ data }: { data: ImageData }) {
   return <canvas ref={ref} className="mc-diff" style={{ width: data.width, height: data.height }} aria-hidden="true" />;
 }
 
-/** The frame's content: images at their natural size from the top left, moved by the shared view. */
-function Layer({ style, images, sizes, only }: { style: CSSProperties; images: CompareImage[]; sizes: (Size | null | undefined)[]; only?: number }) {
+/** The frame's content: images stretched to the frame (the largest image's size) from the top left, moved by the shared view. */
+function Layer({ frame, style, images, sizes, only }: { frame: Size; style: CSSProperties; images: CompareImage[]; sizes: (Size | null | undefined)[]; only?: number }) {
   return (
     <div className="mc-content" style={style}>
       {images.map((im, i) => {
         const s = sizes[i];
         if (s === null) return only === undefined || only === i ? <span key={i} className="mc-missing">{im.label}: could not load</span> : null;
-        return <img key={i} src={im.src} alt={im.label} draggable={false} hidden={only !== undefined && only !== i} style={s ? { width: s.w, height: s.h } : undefined} />;
+        return <img key={i} src={im.src} alt={im.label} draggable={false} hidden={only !== undefined && only !== i} style={s ? { width: frame.w, height: frame.h } : undefined} />;
       })}
     </div>
   );

@@ -8,12 +8,14 @@ import { AnnotateButton, openAnnotator } from './annotate';
 import { HandoffCard } from './handoff';
 import { KIND_LABEL, kindTone } from './needs';
 import { openDiscussionOf } from './specdiscuss';
-import { toThreadLines } from './tasks';
+import { PauseLine, toThreadLines } from './tasks';
 import { ProposalArea, pinCtx } from './proposal';
 import { Thread } from './thread';
+import { useThreadPages } from './threadpages';
 import type { ThreadLine } from './thread';
 import { RequestAnswers } from './home';
 import { Icon, Sheet, Tag, href, useAction } from './ui';
+import { useTermSuggest } from './termsuggest';
 import { draftGist, patchDraft, readDraft, useDraft, useStoredText } from './drafts';
 
 /**
@@ -217,14 +219,15 @@ function ChatSheet({ s, initial, draftKey, onClose }: { s: ProjectState; initial
     if (!hasItem && view === 'item') setView('general');
   }, [hasItem, view]);
   const [picking, setPicking] = useState(false);
-  const [pause, setPause] = useState(false);
   const name = directorName(s);
   const root = directorOf(s);
 
   const general = useGeneralLines(s);
   useFocusLine(focus, general);
   const detail = useLive<TaskDetail>(r.thread ? `/api/tasks/${r.thread.id}` : null, (m) => m.type === 'project' && m.projectId === pid);
-  const itemLines = useMemo(() => (detail.data && detail.data.task.id === r.thread?.id ? toThreadLines(detail.data.timeline, s, name, pinCtx(detail.data.task.id, detail.data.proposal)) : []), [detail.data, s, name, r.thread?.id]);
+  // The thread's newest page, with older pages the reader loaded (threadpages.tsx).
+  const paged = useThreadPages(detail.data && detail.data.task.id === r.thread?.id ? detail.data : null);
+  const itemLines = useMemo(() => (detail.data && detail.data.task.id === r.thread?.id ? toThreadLines(paged.items, s, name, pinCtx(detail.data.task.id, detail.data.proposal)) : []), [detail.data, paged.items, s, name, r.thread?.id]);
   const showing = view === 'general' ? general.lines : itemLines;
   const key = view === 'general' ? 'general' : r.thread?.id ?? '';
   const lastTs = showing[showing.length - 1]?.ts ?? 0;
@@ -242,7 +245,6 @@ function ChatSheet({ s, initial, draftKey, onClose }: { s: ProjectState; initial
     const context = r.viewing ?? (view === 'general' && ctx.kind !== 'general' ? { kind: ctx.kind, id: ctx.id } : undefined);
     if (view === 'item' && row) {
       await api(`/api/tasks/${row.id}/message`, { body: { text, attachments, context: r.viewing, interject: active } });
-      setPause(false);
     } else if (view === 'item' && r.doc) {
       await api(`/api/docs/${r.doc.id}/discuss`, { body: { text, attachments } });
     } else await api(`/api/projects/${pid}/message`, { body: { text, attachments, context } });
@@ -255,7 +257,7 @@ function ChatSheet({ s, initial, draftKey, onClose }: { s: ProjectState; initial
       : showItem && row?.driver?.status === 'working'
         ? { name: row.driver.name, line: row.driver.status_line }
         : null;
-  const lines = showItem ? (r.doc ? [] : itemLines.slice(-40)) : withApprovals(general.lines.slice(-general.shown), s);
+  const lines = showItem ? (r.doc ? [] : itemLines) : withPauses(withApprovals(general.lines.slice(-general.shown), s), s, general.hidden > 0);
   const fullHref = row ? href('p', pid, row.kind === 'discussion' ? 'discussions' : 'tasks', row.id) : null;
 
   const head = (
@@ -323,6 +325,7 @@ function ChatSheet({ s, initial, draftKey, onClose }: { s: ProjectState; initial
         lines={lines}
         loaded={showItem ? (r.doc ? true : !!detail.data) : general.loaded}
         top={top}
+        earlier={showItem && !r.doc ? paged.earlier : null}
         after={!showItem && general.lines.length > 0 ? <HandoffCard s={s} /> : undefined}
         empty={
           showItem && r.doc ? (
@@ -352,8 +355,6 @@ function ChatSheet({ s, initial, draftKey, onClose }: { s: ProjectState; initial
             general={view === 'general'}
             name={name}
             active={active}
-            pause={pause}
-            setPause={setPause}
             target={view === 'item' && row ? row.id : 'director'}
             onPick={() => setPicking(true)}
             onClear={() => {
@@ -441,8 +442,6 @@ function ChatComposer({
   general,
   name,
   active,
-  pause,
-  setPause,
   target,
   onPick,
   onClear,
@@ -454,8 +453,6 @@ function ChatComposer({
   general: boolean;
   name: string;
   active: boolean;
-  pause: boolean;
-  setPause: (v: boolean) => void;
   target: string;
   onPick: () => void;
   onClear: () => void;
@@ -476,8 +473,9 @@ function ChatComposer({
   const [over, setOver] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const draft = useAttachDraft(pid, null, draftKey);
-  // On a running task the send is Interject, which may go empty: it just stops the work (server/taskapi.ts).
-  const canSend = (!!text.trim() || draft.ready.length > 0 || active) && !busy && !draft.uploading;
+  const suggest = useTermSuggest(pid, text, setText, ref);
+  // On a running task the send is Interject: it never pauses the work (server/taskapi.ts).
+  const canSend = (!!text.trim() || draft.ready.length > 0) && !busy && !draft.uploading;
   // Opened from the docked bar: the box takes focus so the keyboard comes up (on iOS only from the same tap).
   useLayoutEffect(() => {
     if (matchMedia('(min-width: 900px)').matches) ref.current?.focus();
@@ -517,7 +515,7 @@ function ChatComposer({
           Change <Icon name="chevron" size={16} />
         </button>
       </div>
-      {active && <p className="muted small chat-pause">Interject stops the work so the director re-evaluates; send it empty to just stop.</p>}
+      {active && <p className="muted small chat-pause">Interject goes ahead of what the director is doing; the work keeps running.</p>}
       {draft.items.length > 0 && (
         <div className="chat-tray">
           {draft.items.map((p) => (
@@ -545,6 +543,7 @@ function ChatComposer({
           ))}
         </div>
       )}
+      {suggest.row}
       <div className="chat-input">
         <AttachButton draft={draft} className="icon-btn chat-attach" label="Attach photos or files" />
         <textarea
@@ -555,11 +554,14 @@ function ChatComposer({
           aria-label={placeholder}
           onChange={(e) => {
             setText(e.target.value);
+            suggest.sync(e.target);
             e.target.style.height = 'auto';
             e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`;
           }}
+          onSelect={(e) => suggest.sync(e.currentTarget)}
           onPaste={pasteInto(draft)}
           onKeyDown={(e) => {
+            if (suggest.onKey(e)) return;
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
               void send();
@@ -748,6 +750,17 @@ function useGeneralLines(s: ProjectState) {
     setShown((n) => n + PAGE);
   };
   return { lines, loaded, shown, hidden, earlier };
+}
+
+/**
+ * Every paused task's pause in the chat log at its time: who paused it and why, with Resume (tasks.tsx PauseLine).
+ * `partial`: older lines are not shown, so a pause from before the first shown line is left out.
+ */
+function withPauses(lines: ThreadLine[], s: ProjectState, partial: boolean): ThreadLine[] {
+  const from = partial ? (lines[0]?.ts ?? Infinity) : -Infinity;
+  const pauses: ThreadLine[] = s.tasks.filter((t) => t.pause && t.pause.ts >= from).map((t) => ({ type: 'node', key: `pause-${t.id}`, ts: t.pause!.ts, node: <PauseLine t={t} named /> }));
+  if (!pauses.length) return lines;
+  return [...lines, ...pauses].sort((a, b) => a.ts - b.ts);
 }
 
 /** After a reply that filed or names a planning task: its Approve control, so the plan can be approved without leaving the chat. */

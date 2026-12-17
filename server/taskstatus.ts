@@ -1,7 +1,7 @@
 import { all, get, now, run } from './db.ts';
 import type { Row } from './db.ts';
 import { workView } from './tasks.ts';
-import { taskTokens } from './usage.ts';
+import { taskWorkTokens } from './usage.ts';
 import { relatedHits } from './related.ts';
 import { doneWhenItems, doneWhenTicks } from './donewhen.ts';
 
@@ -48,7 +48,7 @@ export function similarMedian(t: Row): { work_ms: number | null; tokens: number 
     basis = 'recent';
     rows = all("SELECT * FROM tasks WHERE project_id = ? AND kind = 'task' AND state = 'done' AND id != ? ORDER BY finished_at DESC LIMIT 20", t.project_id, t.id);
   }
-  const value = rows.length < SIMILAR_MIN ? null : { work_ms: median(rows.map((r) => workView(r).work_ms ?? 0)), tokens: median(rows.map((r) => taskTokens(r.id))), n: rows.length, basis };
+  const value = rows.length < SIMILAR_MIN ? null : { work_ms: median(rows.map((r) => workView(r).work_ms ?? 0)), tokens: median(rows.map((r) => taskWorkTokens(r.id) ?? 0)), n: rows.length, basis };
   if (cache.size > 500) cache.clear();
   cache.set(t.id, { at: Date.now(), value });
   return value;

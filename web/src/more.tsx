@@ -1,18 +1,22 @@
 import { useEffect, useState } from 'react';
-import { useVersions } from './previewlist';
+import type { PreviewVersion } from './previewlist';
+import { VersionBrowser } from './versions';
+import type { VersionItem } from './versions';
 import { ModeChoices, openModeSheet } from './projectmode';
-import { api, useLive } from './api';
+import { api, useLive, usePages, withEarlier } from './api';
+import { LoadMore } from './pager';
 import type { JournalEntry, Preview, ProjectState } from './api';
 import { ProjectHostsSetup } from './hosts';
+import { BaselinesSetup } from './baselines';
+import { RulesSetup } from './rules';
 import { AccountsSetup } from './accounts';
-import { PreviewBody, fileUrl } from './preview';
-import { ImportanceLimitsCard } from './importance';
+import { GptSetup } from './gpt';
+import { PreviewBody, PreviewThumb, fileUrl, parseCompare, previewImage } from './preview';
 import { AreasTeam } from './areas';
-import { Chips, ClampBox, Composer, Empty, Icon, Markdown, PREVIEW_EVENT, Sheet, Tag, clock, closePreview, go, href, modelLabel, openPreview, previewHash, previewInHash, useAction, useRoute, PageHeader } from './ui';
-import { InstallEntry } from './install';
+import { Chips, ClampBox, Composer, Empty, Icon, Markdown, PREVIEW_EVENT, Sheet, Tag, clock, closePreview, go, href, modelLabel, openPreview, previewHash, previewInHash, useAction, useRoute, PageHeader, SectionPage } from './ui';
+import type { PageSection } from './ui';
 import { SessionHistory } from './sessions';
-import { NotificationsSetup } from './notify';
-import { TimeZoneSetup } from './timezone';
+import { ProjectNotificationsSetup } from './notify';
 import { KnowledgePage, ProjectSettingsSetup } from './knowledge';
 import { lazyNamed, loadReleases, loadReports, loadToolbox } from './lazy';
 const ReportSourcesSetup = lazyNamed<{ s: import('./api').ProjectState; focus?: string }>(loadReports, 'ReportSourcesSetup');
@@ -25,27 +29,59 @@ function PreviewViewer({ p, s, onClose }: { p: Preview; s: ProjectState; onClose
   const agent = s.agents.find((a) => a.id === p.agent_id);
   const task = p.task_id ? [...s.tasks, ...s.discussions].find((t) => t.id === p.task_id) : undefined;
   const { busy, run } = useAction();
-  // Its versions, a step away (previewlist.tsx): the latest shows first.
-  const { shown, loading, switcher } = useVersions(p, s.project.id);
+  // Its versions in the version browser (versions.tsx); the latest shows first.
+  const count = p.version ?? 1;
+  const { data } = useLive<{ versions: PreviewVersion[] }>(count > 1 ? `/api/previews/${p.id}/versions` : null, (m) => m.type === 'project' && m.projectId === s.project.id);
+  const versions = data?.versions;
+  const [at, setAt] = useState<number | null>(null);
+  // A new version arriving brings it back to the latest.
+  useEffect(() => setAt(null), [count]);
+  const i = versions ? Math.min(at ?? versions.length - 1, versions.length - 1) : 0;
+  const asPreview = (v: PreviewVersion): Preview => ({ ...p, kind: v.kind, title: v.title, caption: v.caption, file: v.file, content: v.content, created_at: v.created_at, feedback: undefined });
+  const shown = versions && i < versions.length - 1 ? asPreview(versions[i]) : p;
+  const items: VersionItem[] | null =
+    versions && versions.length > 1
+      ? versions.map((v) => {
+          const vp = asPreview(v);
+          const img = previewImage(vp);
+          const c = parseCompare(vp)?.after;
+          return { key: v.version, at: v.created_at, commit: v.commit_sha, taskId: p.task_id ?? null, recipe: v.recipe, image: img ? { src: img, width: c?.width, height: c?.height } : null, thumb: <PreviewThumb p={vp} /> };
+        })
+      : null;
+  const vAgent = versions?.[i]?.agent_name;
+  const body = <PreviewBody p={shown} full />;
   return (
     <Sheet title={shown.title} onClose={onClose} wide swipeDown>
       <div className="viewer">
-        {switcher && <div className="row viewer-versions">{switcher}</div>}
-        {loading ? <div className="loading small">Loading…</div> : <PreviewBody p={shown} />}
+        {items ? (
+          <VersionBrowser items={items} at={i} onAt={setAt}>
+            {body}
+          </VersionBrowser>
+        ) : count > 1 ? (
+          <div className="loading small">Loading…</div>
+        ) : (
+          body
+        )}
         {shown.caption && <Markdown text={shown.caption} />}
         <div className="row wrap muted small">
           <span>
-            {agent ? <a href={href('p', s.project.id, 'agents', agent.id)}>{agent.name}</a> : 'You'} · {clock(p.created_at)}
-            {task && (
+            {items ? (
+              vAgent ?? 'You'
+            ) : (
               <>
-                {' '}
-                · {task.kind === 'discussion' ? 'discussion' : 'task'} <a href={href('p', s.project.id, 'tasks', task.id)}>{task.title}</a>
+                {agent ? <a href={href('p', s.project.id, 'agents', agent.id)}>{agent.name}</a> : 'You'} · {clock(p.created_at)}
+                {task && (
+                  <>
+                    {' '}
+                    · {task.kind === 'discussion' ? 'discussion' : 'task'} <a href={href('p', s.project.id, 'tasks', task.id)}>{task.title}</a>
+                  </>
+                )}
               </>
             )}
           </span>
           <span className="spacer" />
-          {p.file && (
-            <a className="btn small quiet" href={fileUrl(p.file)} target="_blank" rel="noreferrer">
+          {shown.file && (
+            <a className="btn small quiet" href={fileUrl(shown.file)} target="_blank" rel="noreferrer">
               <Icon name="external" size={16} /> Open file
             </a>
           )}
@@ -101,7 +137,11 @@ export function PreviewHost() {
   const want = at ?? legacy;
   const { data: s, error } = useLive<ProjectState>(want ? `/api/projects/${want.pid}` : null, (m) => m.type === 'project' && m.projectId === want?.pid);
   // An old id grouped into a preview as an earlier version opens that preview (server/store.ts previewAliases).
-  const p = s && want && s.project.id === want.pid ? s.previews.find((x) => x.id === want.id || x.id === s.preview_aliases?.[want.id]) : undefined;
+  const listed = s && want && s.project.id === want.pid ? s.previews.find((x) => x.id === want.id || x.id === s.preview_aliases?.[want.id]) : undefined;
+  // Older than the state's newest previews, or its content left out of the list: loaded whole (server/pages.ts).
+  const fetchId = s && want && s.project.id === want.pid && (!listed || listed.content_cut) ? (listed?.id ?? s.preview_aliases?.[want.id] ?? want.id) : null;
+  const one = useLive<{ preview: Preview }>(fetchId ? `/api/previews/${fetchId}` : null, (m) => m.type === 'project' && m.projectId === want?.pid);
+  const p = fetchId ? one.data?.preview : listed;
   // A link to a preview by id (the old Previews page): the same viewer, over the preview's task when it has one, else Home.
   useEffect(() => {
     if (!legacy || !s || s.project.id !== legacy.pid) return;
@@ -111,8 +151,8 @@ export function PreviewHost() {
   }, [legacy?.pid, legacy?.id, s, p]);
   // Removed, or never there: nothing to show.
   useEffect(() => {
-    if (at && ((s && s.project.id === at.pid && !p) || error)) closePreview();
-  }, [at, s, p, error]);
+    if (at && ((s && s.project.id === at.pid && !p && (!fetchId || one.error)) || error)) closePreview();
+  }, [at, s, p, error, fetchId, one.error]);
   if (!at || !p || !s) return null;
   return <PreviewViewer key={p.id} p={p} s={s} onClose={closePreview} />;
 }
@@ -155,7 +195,19 @@ function Journal({ s, focus }: { s: ProjectState; focus?: string }) {
   useEffect(() => {
     if (focus) document.getElementById(focus)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   }, [focus]);
-  const entries = s.journal.filter((j) => kind === 'all' || j.kind === kind);
+  // The state holds the newest entries; earlier ones, and a kind's own, come from the server a page at a time.
+  const base = `/api/projects/${s.project.id}/journal`;
+  const ofKind = useLive<{ entries: JournalEntry[]; cursor: string | null; total: number }>(kind === 'all' ? null : `${base}?kind=${kind}`, (m) => m.type === 'project' && m.projectId === s.project.id).data;
+  const pages = usePages<JournalEntry>(kind === 'all' ? base : `${base}?kind=${kind}`, 'entries', kind === 'all' ? s.cursors?.journal : ofKind?.cursor);
+  const entries = withEarlier(kind === 'all' ? s.journal : (ofKind?.entries ?? s.journal.filter((j) => j.kind === kind)), pages.items);
+  const total = kind === 'all' ? (s.counts?.journal ?? entries.length) : (ofKind?.total ?? entries.length);
+  // A link to an entry not loaded yet: load earlier pages until it is (at most a few hundred entries back).
+  const want = focus?.startsWith('j') ? Number(focus.slice(1)) : NaN;
+  const missing = Number.isFinite(want) && !entries.some((j) => j.id === want);
+  useEffect(() => {
+    if (missing && pages.more && !pages.busy && !pages.error && pages.items.length < 600) pages.more();
+    else if (focus && !missing) document.getElementById(focus)?.scrollIntoView({ block: 'start' });
+  }, [missing, pages.more, pages.busy]);
   // Entries arrive newest first; group consecutive runs that share a phase.
   const groups: { phase: string; entries: JournalEntry[] }[] = [];
   for (const j of entries) {
@@ -221,6 +273,7 @@ function Journal({ s, focus }: { s: ProjectState; focus?: string }) {
           </ol>
         </div>
       ))}
+      <LoadMore more={pages.more} busy={pages.busy} error={pages.error} left={total - entries.length} label="Earlier entries" />
     </>
   );
 }
@@ -285,103 +338,129 @@ export function Setup({ s, focus }: { s: ProjectState; focus?: string }) {
   const [idleMinutes, setIdleMinutes] = useState(s.project.session_idle_minutes ? String(s.project.session_idle_minutes) : '');
   const idleValue = idleMinutes.trim() ? Number(idleMinutes) : null;
   const idleChanged = idleValue !== (s.project.session_idle_minutes ?? null);
+  const [repo, setRepo] = useState(s.project.github_repo ?? '');
+  const repoChanged = repo.trim() !== (s.project.github_repo ?? '');
   const [saved, setSaved] = useState(false);
   const { busy, error, run } = useAction();
-  const dirty = name !== s.project.name || autonomy !== s.project.autonomy || coldChanged || idleChanged || triageChanged;
+  const dirty = name !== s.project.name || autonomy !== s.project.autonomy || coldChanged || idleChanged || triageChanged || repoChanged;
 
   const save = async () => {
-    const done = await run(() => api(`/api/projects/${s.project.id}`, { method: 'PATCH', body: { name, autonomy, ...(coldChanged ? { cold_days: coldValue } : {}), ...(idleChanged ? { session_idle_minutes: idleValue } : {}), ...(triageChanged ? { permission_answerer: answerer, triage_minutes: minutesValue } : {}) } }));
+    const done = await run(() => api(`/api/projects/${s.project.id}`, { method: 'PATCH', body: { name, autonomy, ...(coldChanged ? { cold_days: coldValue } : {}), ...(idleChanged ? { session_idle_minutes: idleValue } : {}), ...(repoChanged ? { github_repo: repo.trim() || null } : {}), ...(triageChanged ? { permission_answerer: answerer, triage_minutes: minutesValue } : {}) } }));
     setSaved(done);
   };
 
-  return (
-    <section className="setup">
-      <PageHeader title="Setup" />
-      {/* The same four choices as the mode pill's menu (projectmode.tsx), confirmed in its sheet. */}
-      <h2>Mode</h2>
-      <ModeChoices mode={s.mode?.mode ?? 'running'} onPick={(m) => openModeSheet(s.project.id, m)} name="setup-mode" />
-
-      <div className="card form">
-        <label>
-          Project name
-          <input value={name} onChange={(e) => setName(e.target.value)} />
-        </label>
-        <p className="muted small">
-          <Icon name="folder" size={16} /> {s.project.path}
-        </p>
-        <label>
-          A session ends after (minutes without activity)
-          <input type="number" inputMode="numeric" min={5} max={720} value={idleMinutes} placeholder={`${s.idleMinutesDefault ?? 30} (default)`} onChange={(e) => setIdleMinutes(e.target.value)} />
-        </label>
-      </div>
-
-      <h2>Importance limits</h2>
-      <ImportanceLimitsCard s={s} />
-
-      <h2>Autonomy</h2>
-      <AutonomyPicker value={autonomy} onChange={setAutonomy} />
-
-      <p className="small">
-        <a href={href('p', s.project.id, 'setup', 'decisions')}>Decisions made for you</a>
-      </p>
-      <h2>Who answers permissions</h2>
-      <AnswererPicker value={answerer} onChange={setAnswerer} />
-      {answerer === 'director' && (
-        <div className="card form">
-          <label>
-            Comes to you if the director has not decided within (minutes)
-            <input type="number" inputMode="numeric" min={1} max={240} value={minutes} placeholder="10 (default)" onChange={(e) => setMinutes(e.target.value)} />
-          </label>
+  const pid = s.project.id;
+  // Docked at the bottom only while there is something to save; otherwise it would cover the page for nothing. The
+  // unsaved choices are in Project and Permissions; it stays while switching sections with changes unsaved.
+  const saveBar =
+    dirty || busy || error ? (
+      <div className="save-bar">
+        {error && <p className="error-text">{error}</p>}
+        <div className="row">
+          <button className="btn primary" disabled={busy || !dirty} onClick={save}>
+            Save changes
+          </button>
         </div>
-      )}
-
-      {/* Builders at once, subagents per builder and the tiers (areas.tsx); each is saved as soon as it changes. */}
-      <AreasTeam s={s} />
-
-      {/* Docked at the bottom only while there is something to save; otherwise it would cover the page for nothing. */}
-      {dirty || busy || error ? (
-        <div className="save-bar">
-          {error && <p className="error-text">{error}</p>}
-          <div className="row">
-            <button className="btn primary" disabled={busy || !dirty} onClick={save}>
-              Save changes
+      </div>
+    ) : (
+      saved && <p className="muted small">Saved.</p>
+    );
+  const sections: PageSection[] = [
+    {
+      id: 'project',
+      title: 'Project',
+      titled: false,
+      body: (
+        <>
+          {/* The same four choices as the mode pill's menu (projectmode.tsx), confirmed in its sheet. */}
+          <h2>Mode</h2>
+          <ModeChoices mode={s.mode?.mode ?? 'running'} onPick={(m) => openModeSheet(pid, m)} name="setup-mode" />
+          <div className="card form">
+            <label>
+              Project name
+              <input value={name} onChange={(e) => setName(e.target.value)} />
+            </label>
+            <p className="muted small">
+              <Icon name="folder" size={16} /> {s.project.path}
+            </p>
+            <label>
+              A session ends after (minutes without activity)
+              <input type="number" inputMode="numeric" min={5} max={720} value={idleMinutes} placeholder={`${s.idleMinutesDefault ?? 30} (default)`} onChange={(e) => setIdleMinutes(e.target.value)} />
+            </label>
+            <label>
+              GitHub repository
+              <input value={repo} placeholder="owner/name (default: the checkout's origin)" autoCapitalize="off" autoCorrect="off" spellCheck={false} onChange={(e) => setRepo(e.target.value)} />
+            </label>
+          </div>
+          <h2>Archive</h2>
+          <div className="card row wrap">
+            <span className="grow" />
+            <button className="btn" disabled={busy} onClick={() => run(() => api(`/api/projects/${pid}`, { method: 'PATCH', body: { archived: !s.project.archived } }))}>
+              {s.project.archived ? 'Restore project' : 'Archive project'}
+            </button>
+            <button
+              className="btn danger quiet"
+              disabled={busy}
+              onClick={async () => {
+                if (confirm(`Remove "${s.project.name}" from Helm? Its agents, history and previews are deleted. The folder stays.`) && (await run(() => api(`/api/projects/${pid}`, { method: 'DELETE' })))) go();
+              }}
+            >
+              Remove from Helm
             </button>
           </div>
-        </div>
-      ) : (
-        saved && <p className="muted small">Saved.</p>
-      )}
-
-      <ProjectSettingsSetup s={s} focus={focus} />
-      <KnowledgePage s={s} focus={focus} />
-
-      <AccountsSetup s={s} />
-      <ProjectHostsSetup s={s} />
-
-      <ProjectToolboxSetup s={s} />
-      <ReportSourcesSetup s={s} focus={focus} />
-      <ReleaseRecipeSetup s={s} />
-
-      <InstallEntry place="setup" />
-      <NotificationsSetup projectId={s.project.id} projectName={s.project.name} />
-      <TimeZoneSetup />
-
-      <h2>Archive</h2>
-      <div className="card row wrap">
-        <span className="grow" />
-        <button className="btn" disabled={busy} onClick={() => run(() => api(`/api/projects/${s.project.id}`, { method: 'PATCH', body: { archived: !s.project.archived } }))}>
-          {s.project.archived ? 'Restore project' : 'Archive project'}
-        </button>
-        <button
-          className="btn danger quiet"
-          disabled={busy}
-          onClick={async () => {
-            if (confirm(`Remove "${s.project.name}" from Helm? Its agents, history and previews are deleted. The folder stays.`) && (await run(() => api(`/api/projects/${s.project.id}`, { method: 'DELETE' })))) go();
-          }}
-        >
-          Remove from Helm
-        </button>
-      </div>
-    </section>
+        </>
+      ),
+    },
+    {
+      id: 'permissions',
+      title: 'Permissions',
+      titled: false,
+      body: (
+        <>
+          <h2>Autonomy</h2>
+          <AutonomyPicker value={autonomy} onChange={setAutonomy} />
+          <p className="small">
+            <a href={href('p', pid, 'setup', 'decisions')}>Decisions made for you</a>
+          </p>
+          <h2>Who answers permissions</h2>
+          <AnswererPicker value={answerer} onChange={setAnswerer} />
+          {answerer === 'director' && (
+            <div className="card form">
+              <label>
+                Comes to you if the director has not decided within (minutes)
+                <input type="number" inputMode="numeric" min={1} max={240} value={minutes} placeholder="10 (default)" onChange={(e) => setMinutes(e.target.value)} />
+              </label>
+            </div>
+          )}
+        </>
+      ),
+    },
+    // Builders at once, subagents per builder and the tiers (areas.tsx); each is saved as soon as it changes.
+    { id: 'team', title: 'Team', titled: false, body: <AreasTeam s={s} /> },
+    { id: 'agent-context', title: 'Agent settings', titled: false, body: <ProjectSettingsSetup s={s} /> },
+    { id: 'knowledge', title: 'Knowledge', body: <KnowledgePage s={s} focus={focus} /> },
+    { id: 'accounts', title: 'Claude account', titled: false, body: <AccountsSetup s={s} /> },
+    { id: 'gpt', title: 'GPT', titled: false, body: <GptSetup /> },
+    { id: 'hosts', title: 'Hosts', titled: false, body: <ProjectHostsSetup s={s} /> },
+    { id: 'toolbox', title: 'Toolbox', titled: false, body: <ProjectToolboxSetup s={s} /> },
+    { id: 'reports', title: 'Report sources', titled: false, body: <ReportSourcesSetup s={s} /> },
+    { id: 'releases', title: 'Releases', titled: false, body: <ReleaseRecipeSetup s={s} /> },
+    { id: 'baselines', title: 'Baselines', titled: false, body: <BaselinesSetup s={s} /> },
+    { id: 'rules', title: 'Rules', titled: false, body: <RulesSetup s={s} /> },
+    { id: 'notifications', title: 'Notifications', body: <ProjectNotificationsSetup projectId={pid} /> },
+  ];
+  // Links naming a part of a section open that section; This device moved to the Helm page.
+  useEffect(() => {
+    if (focus && DEVICE.includes(focus)) location.replace(href('system', focus === 'timezone' || focus === 'install' ? 'device' : focus));
+  }, [focus]);
+  const current = (focus && SETUP_ALIASES[focus]) || focus;
+  return (
+    <>
+      <SectionPage title="Setup" base={['p', pid, 'setup']} sections={sections} current={current} className="setup" />
+      {saveBar}
+    </>
   );
 }
+
+const DEVICE = ['device', 'timezone', 'install'];
+const SETUP_ALIASES: Record<string, string> = { autonomy: 'permissions', settings: 'agent-context' };

@@ -82,3 +82,45 @@ test('the queue goes to whichever builder frees first, after what it waits for',
   assert.deepEqual(p.get('b'), [60, 120, 'Builder 2']);
   assert.deepEqual(p.get('c'), [500, 560, 'Builder']);
 });
+
+test('folders from touches, and each lane mode', () => {
+  assert.equal(tl.folderOf(['web/src/ideas.tsx', 'web/src/map.tsx', 'server/map.ts']), 'web/src');
+  assert.equal(tl.folderOf(['server/map.ts']), 'server');
+  assert.equal(tl.folderOf(['levels/forest/**', 'levels/forest/a/b.png']), 'levels/forest');
+  assert.equal(tl.folderOf(['README.md']), 'Top level');
+  assert.equal(tl.folderOf([]), '');
+  const linked = { entry: 'Ideas board', section: 'Talking', folder: 'web/src' };
+  const loose = { entry: '', section: '', folder: 'server' };
+  assert.deepEqual(tl.lanesOf(linked, 2), { auto: 'Ideas board', spec: 'Talking', folders: 'web/src' });
+  assert.deepEqual(tl.lanesOf(linked, 6), { auto: 'Talking', spec: 'Talking', folders: 'web/src' });
+  assert.deepEqual(tl.lanesOf(loose, 6), { auto: 'Unsorted · server', spec: 'Unsorted · server', folders: 'server' });
+  assert.equal(tl.lanesOf({ entry: '', section: '', folder: '' }, 6).folders, 'No folder');
+});
+
+test('markers, threads, thumbnails and the metric track', () => {
+  const p = db.newId('pr');
+  db.run('INSERT INTO projects (id, name, path, phase, autonomy, structure, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)', p, 'tl3', SCRATCH, 'Build', 'auto', JSON.stringify(defaultStructure()), db.now(), db.now());
+  const d = { id: db.newId('disc') };
+  db.run("INSERT INTO tasks (id, project_id, title, state, kind, created_at, updated_at) VALUES (?,?,'Stress test findings','open','discussion',?,?)", d.id, p, db.now(), db.now());
+  const a = tasks.createTask(p, { title: 'Refit', state: 'active', origin: 'director' }, USER);
+  const b = tasks.createTask(p, { title: 'Partition', state: 'active', origin: 'director' }, USER);
+  for (const t of [a, b]) db.run('INSERT INTO discussion_tasks (discussion_id, task_id, created_at) VALUES (?,?,?)', d.id, t.id, db.now());
+  db.run("INSERT INTO previews (id, project_id, kind, title, file, created_at, task_id) VALUES (?,?,'image','Shot','x.png',?,?)", db.newId('pv'), p, db.now(), a.id);
+  db.run("INSERT INTO journal (project_id, kind, title, ts, task_id) VALUES (?,'decision','Preset F as default',?,?)", p, db.now(), a.id);
+  db.run("INSERT INTO dashboards (id, project_id, title, description, state, created_at, updated_at) VALUES ('d_tl', ?, 'Perf', '', 'ready', ?, ?)", p, db.now(), db.now());
+  db.run("INSERT INTO tiles (id, dashboard_id, project_id, kind, title, caption, grp, position, deps, recipe, expensive, data, created_at, updated_at) VALUES ('tile_tl', 'd_tl', ?, 'number', 'Frame time', '', '', 0, '{}', '{}', 0, NULL, ?, ?)", p, db.now(), db.now());
+  for (const [v, task] of [[14.1, null], [14.9, a.id]] as const) {
+    db.run("INSERT INTO tile_history (tile_id, project_id, data, task_id, created_at) VALUES ('tile_tl', ?, ?, ?, ?)", p, JSON.stringify({ value: v, unit: 'ms', target: 15 }), task, db.now());
+    db.advanceClock(MIN);
+  }
+  const view = tl.projectTimeline(p);
+  const ta = view.tasks.find((t) => t.id === a.id)!;
+  assert.equal(ta.thumb?.file, 'x.png');
+  assert.equal(ta.discussion, d.id);
+  assert.deepEqual(view.threads.map((t) => ({ ...t, tasks: [...t.tasks].sort() })), [{ id: d.id, title: 'Stress test findings', tasks: [a.id, b.id].sort() }]);
+  assert.deepEqual(view.markers.map((m) => [m.kind, m.title, m.task_id]), [['decision', 'Preset F as default', a.id]]);
+  assert.equal(view.metric?.title, 'Frame time');
+  assert.deepEqual(view.metric?.points.map((x) => [x.value, x.task_id]), [[14.1, null], [14.9, a.id]]);
+  assert.equal(view.metric?.target, 15);
+  assert.equal(tl.projectTimeline(p, 28, db.now(), 'none').metric, null);
+});

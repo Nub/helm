@@ -1,8 +1,10 @@
-import { all, get, newId, now, run, tx } from './db.ts';
+import { all, get, now, run, tx } from './db.ts';
+import { PENDING_SQL as PENDING_LIST, dropHeld, editRequest, insertRequest, moveRequest, moveRequests, needsAnswered, openRequestRows, touchHeld } from './reqstate.ts';
+import type { RequestStatus } from './reqstate.ts';
 import type { Row } from './db.ts';
 import { getAgent, inboxView, onTouch, touchProject } from './store.ts';
 import { notifyRequest, notifyRequests, safe } from './notify.ts';
-import { createTask, getTask, taskRef } from './tasks.ts';
+import { addTaskMessage, createTask, getTask, taskRef } from './tasks.ts';
 import { formatRequestText, splitAction } from './reqformat.ts';
 import type { Author } from './tasks.ts';
 
@@ -13,11 +15,11 @@ import type { Author } from './tasks.ts';
  * "needs response"; that is derived from the rows, never stored, so answering or dismissing a request (or Helm
  * dismissing permission requests on restart) clears it by itself.
  *
- * Where a request lands when nothing names a task:
- * - question or action: the asking agent's task; else a new discussion titled from the question.
- * - permission and agent_error: the agent's task; else that agent's standing "Requests from <name>" discussion
- *   (tasks.requests_agent_id), reused while it is open.
- * - structure and any other kind: a new discussion titled from the request.
+ * Where a request lands when nothing names a task (never a new discussion: discussions start only from the user):
+ * - question, action, permission and agent_error: the asking agent's task;
+ * - else, from an agent: that agent's standing "Requests from <name>" holder (tasks.requests_agent_id);
+ * - else (Helm itself: Update Helm, disk, toolbox, watches): the project's "Requests from Helm" holder
+ *   (tasks.system_thread = 'helm'). Holders are not discussions; their open requests show under Needs you.
  */
 
 /** action: something the user must do outside Helm ("To do"), answered Done or Can't / not yet. */
@@ -27,7 +29,8 @@ export type RequestKind = 'question' | 'action' | 'permission' | 'structure' | '
 /** The answers an action request takes. */
 export const ACTION_CHOICES = ['Done', "Can't / not yet"] as const;
 
-const byAgent = (agent: Row | undefined): Author => (agent ? { author: 'director', name: agent.name, id: agent.id } : { author: 'system', name: 'Helm' });
+const HELM: Author = { author: 'system', name: 'Helm' };
+const byAgent = (agent: Row | undefined): Author => (agent ? { author: 'director', name: agent.name, id: agent.id } : HELM);
 
 /**
  * The standing holder of an agent's permission requests while it has no task, created on demand. It is plumbing, not a
@@ -52,13 +55,30 @@ function standingDiscussion(projectId: string, agent: Row): Row {
   return getTask(d.id)!;
 }
 
-/** Holders of requests that are not discussions: an agent's standing requests holder, and the old Inbox archive. */
-export const isRequestHolder = (t: Row) => t.requests_agent_id != null || !!t.inbox_archive;
-/** SQL condition (on tasks, optionally aliased) leaving request holders out of anything listed as discussions. */
-export const NOT_HOLDER = (alias = '') => `${alias}requests_agent_id IS NULL AND ${alias}inbox_archive = 0`;
+/** The project's holder of Helm's own requests that concern no task (Update Helm, disk, toolbox), created on demand. */
+export function helmHolder(projectId: string): Row {
+  const found = get("SELECT * FROM tasks WHERE project_id = ? AND system_thread = 'helm' ORDER BY created_at DESC LIMIT 1", projectId);
+  if (found) {
+    if (found.state !== 'open') run("UPDATE tasks SET state = 'open', updated_at = ? WHERE id = ?", now(), found.id);
+    return getTask(found.id)!;
+  }
+  const d = createTask(projectId, { title: 'Requests from Helm', state: 'open', origin: 'director', kind: 'discussion', status_summary: 'Requests from Helm that concern no task.' }, HELM);
+  run("UPDATE tasks SET system_thread = 'helm' WHERE id = ?", d.id);
+  return getTask(d.id)!;
+}
 
-/** Statuses of a request still waiting on someone (triage.ts PENDING): the user, the director or the check. */
-const PENDING_SQL = "('open', 'director', 'check')";
+/**
+ * Threads that are not discussions (tasks.system_thread): 'helm' (the holder above), 'peer' (a thread with another
+ * project's director, crossproject.ts), 'recipe' (the Release recipe thread, recipework.ts). Never listed as discussions.
+ */
+export type SystemThread = 'helm' | 'peer' | 'recipe';
+/** Holders of requests that are not discussions: an agent's standing holder, Helm's holder, the old Inbox archive. */
+export const isRequestHolder = (t: Row) => t.requests_agent_id != null || !!t.inbox_archive || t.system_thread === 'helm';
+/** SQL condition (on tasks, optionally aliased) leaving request holders and system threads out of anything listed as discussions. */
+export const NOT_HOLDER = (alias = '') => `${alias}requests_agent_id IS NULL AND ${alias}inbox_archive = 0 AND ${alias}system_thread IS NULL`;
+
+/** Statuses of a request still waiting on someone (reqstate.ts PENDING): the user, the director or the check. */
+const PENDING_SQL = PENDING_LIST;
 
 /**
  * Settle every open standing holder with nothing pending in it (quietly: no thread note; the next request reopens it).
@@ -66,7 +86,7 @@ const PENDING_SQL = "('open', 'director', 'check')";
  */
 export function settleIdleHolders(projectId?: string): number {
   const res = run(
-    `UPDATE tasks SET state = 'settled' WHERE requests_agent_id IS NOT NULL AND kind = 'discussion' AND state = 'open' ${projectId ? 'AND project_id = ?' : ''}
+    `UPDATE tasks SET state = 'settled' WHERE (requests_agent_id IS NOT NULL OR system_thread = 'helm') AND kind = 'discussion' AND state = 'open' ${projectId ? 'AND project_id = ?' : ''}
        AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.task_id = tasks.id AND i.status IN ${PENDING_SQL})`,
     ...(projectId ? [projectId] : []),
   );
@@ -76,6 +96,7 @@ onTouch((projectId) => settleIdleHolders(projectId));
 
 /** Who a holder's requests are from, for Needs you: the agent's name and what it is doing (its task, else its role). */
 export function holderView(t: Row): Row | null {
+  if (t.system_thread === 'helm') return { agent_id: null, agent_name: 'Helm', task_id: null, context: 'requests that concern no task' };
   if (t.requests_agent_id == null) return null;
   const a = get('SELECT id, name, role_id, task_id, status FROM agents WHERE id = ?', t.requests_agent_id);
   if (!a) return { agent_id: t.requests_agent_id, agent_name: String(t.title).replace(/^Requests from /, ''), context: '' };
@@ -95,8 +116,7 @@ export function homeFor(projectId: string, agent: Row | undefined, kind: string,
   const own = agent?.task_id ? getTask(agent.task_id) : undefined;
   const then = !own || askedAt === undefined || own.created_at <= askedAt;
   if (own && then && own.project_id === projectId && (kind === 'question' || kind === 'action' || kind === 'permission' || kind === 'agent_error')) return own;
-  if ((kind === 'permission' || kind === 'agent_error') && agent) return standingDiscussion(projectId, agent);
-  return createTask(projectId, { title: title.slice(0, 160), state: 'open', origin: 'director', kind: 'discussion' }, byAgent(agent));
+  return agent && agent.project_id === projectId ? standingDiscussion(projectId, agent) : helmHolder(projectId);
 }
 
 /** File a request in its home. Returns the new inbox id and the home. */
@@ -120,15 +140,13 @@ export function createRequest(input: {
   const out = tx(() => {
     const agent = input.agentId ? getAgent(input.agentId) : undefined;
     const home = homeFor(input.projectId, agent, input.kind, input.title, input.task);
-    const id = newId('in');
     // Filed by an agent in the middle of its turn: held until the turn ends (releaseHeld), so the user sees only the
     // final form, in one notification. Permission prompts and agent errors stop work and are never held.
     held = !!agent && agent.status === 'working' && HOLDABLE.includes(input.kind) && (input.status ?? 'open') === 'open';
-    run(
-      'INSERT INTO inbox (id, project_id, agent_id, kind, title, body, options, payload, importance, blocking, created_at, task_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      id, input.projectId, input.agentId, input.kind, input.title, input.body,
-      JSON.stringify(input.options ?? []), JSON.stringify(input.payload ?? {}), input.importance, input.blocking ? 1 : 0, now(), home.id, held ? 'held' : input.status ?? 'open',
-    );
+    const id = insertRequest({
+      projectId: input.projectId, agentId: input.agentId, kind: input.kind, title: input.title, body: input.body, options: input.options, payload: input.payload,
+      importance: input.importance, blocking: input.blocking, taskId: home.id, status: (held ? 'held' : input.status ?? 'open') as RequestStatus,
+    });
     // New activity: it sorts up among discussions. A discussion's revisit reminder is not activity (discrevisit.ts).
     if (!(input.payload as Row | undefined)?.revisit) run('UPDATE tasks SET updated_at = ? WHERE id = ?', now(), home.id);
     return { id, home };
@@ -153,10 +171,7 @@ const HOLDABLE: string[] = ['question', 'action', 'structure'];
 export function releaseHeld(agentId: string): string[] {
   const rows = all("SELECT id, project_id FROM inbox WHERE agent_id = ? AND status = 'held' ORDER BY created_at", agentId);
   if (!rows.length) return [];
-  const at = now();
-  tx(() => {
-    for (const r of rows) run("UPDATE inbox SET status = 'open', created_at = ? WHERE id = ? AND status = 'held'", at, r.id);
-  });
+  moveRequests(rows.map((r) => r.id as string), 'open', {}, { from: ['held'] });
   for (const p of new Set(rows.map((r) => r.project_id as string))) touchProject(p);
   const ids = rows.map((r) => r.id as string);
   safe(() => requestNotices.many(ids));
@@ -187,14 +202,14 @@ export function releaseStale(): number {
  * reason (the thread shows it). A shown request never changes: to change one, withdraw it and file a new one.
  * Returns an error, or null.
  */
-export function withdrawRequest(id: string, reason: string): string | null {
+export function withdrawRequest(id: string, reason: string, answered?: string): string | null {
   const r = get('SELECT * FROM inbox WHERE id = ?', id);
   if (!r) return `No request ${id}.`;
   if (r.status === 'held') {
     tx(() => {
-      run('DELETE FROM inbox WHERE id = ?', id);
+      dropHeld(id);
       // A withdrawal touches the agent's other held requests: the quiet spell starts again (releaseQuiet).
-      run("UPDATE inbox SET created_at = ? WHERE agent_id = ? AND status = 'held'", now(), r.agent_id);
+      if (r.agent_id) touchHeld(r.agent_id);
       needsAnswered(id);
       run('UPDATE proposal_rounds SET request_id = NULL WHERE request_id = ?', id);
     });
@@ -208,10 +223,10 @@ export function withdrawRequest(id: string, reason: string): string | null {
     touchProject(r.project_id);
     return null;
   }
-  tx(() => {
-    run("UPDATE inbox SET status = 'withdrawn', answer = ?, answered_at = ? WHERE id = ? AND status = 'open'", reason.replace(/\s+/g, ' ').trim().slice(0, 200), now(), id);
-    needsAnswered(id);
-  });
+  const line = reason.replace(/\s+/g, ' ').trim().slice(0, 200);
+  // Answered somewhere else (in the conversation, in a thread): it ends as answered, with the user's words.
+  if (answered?.trim()) moveRequest(id, 'answered', { answer: `${answered.replace(/\s+/g, ' ').trim().slice(0, 300)} (in the conversation)`, decisionReason: line });
+  else moveRequest(id, 'withdrawn', { answer: line });
   touchProject(r.project_id);
   return null;
 }
@@ -229,12 +244,9 @@ export const landedOn = (home: Row) => `It is on ${taskRef(home)}; the user sees
 
 // ---------- needs response, derived ----------
 
-/** A task or discussion's open requests, blocking first, then most important, then oldest. */
+/** A task or discussion's open requests (with those of tasks merged into it), blocking first, then most important, then oldest. */
 export function openRequests(taskId: string): Row[] {
-  return all(
-    "SELECT inbox.*, agents.name AS agent_name FROM inbox LEFT JOIN agents ON agents.id = inbox.agent_id WHERE inbox.task_id = ? AND inbox.status = 'open' ORDER BY inbox.blocking DESC, inbox.importance DESC, inbox.created_at",
-    taskId,
-  ).map(inboxView);
+  return openRequestRows({ homeId: taskId }).map(inboxView);
 }
 
 /** What a row of the Tasks or Discussions list shows about requests waiting on the user. */
@@ -261,31 +273,54 @@ export function homeRequests(): { open: number; handled: number; moved: number; 
     for (const r of rows) {
       const aliased = r.task_id ? getTask(r.task_id) : undefined;
       if (aliased && aliased.project_id === r.project_id) {
-        run('UPDATE inbox SET task_id = ? WHERE id = ?', aliased.id, r.id);
+        editRequest(r.id, { taskId: aliased.id });
         counts.moved++;
         continue;
       }
       const agent = r.agent_id ? getAgent(r.agent_id) : undefined;
       if (r.status !== 'open') {
         const home = archiveFor(r.project_id, r.created_at);
-        run('UPDATE inbox SET task_id = ? WHERE id = ?', home.id, r.id);
+        editRequest(r.id, { taskId: home.id });
         // The archive dates from its requests, so it does not jump to the top of the Discussions list.
         run('UPDATE tasks SET updated_at = MAX(updated_at, ?) WHERE id = ?', Math.max(r.answered_at ?? 0, r.created_at), home.id);
         counts.handled++;
         continue;
       }
       const home = homeFor(r.project_id, agent, r.kind, r.title, undefined, r.created_at);
-      run('UPDATE inbox SET task_id = ? WHERE id = ?', home.id, r.id);
-      // The discussion was made for this request: it dates from it, so the thread reads in order.
-      if (home.created_at > r.created_at && home.kind === 'discussion' && !home.requests_agent_id) {
-        run('UPDATE tasks SET created_at = ? WHERE id = ?', r.created_at, home.id);
-        run("UPDATE task_messages SET created_at = ? WHERE task_id = ? AND kind = 'state'", r.created_at - 1, home.id);
-      }
+      editRequest(r.id, { taskId: home.id });
       counts.open++;
     }
   });
   counts.discussions = ((get("SELECT COUNT(*) AS n FROM tasks WHERE kind = 'discussion'")?.n as number) ?? 0) - before;
   return counts;
+}
+
+/**
+ * Before discussions started only from the user, Helm made one for each request that named no task ("Update Helm",
+ * a director's question with no task), and cross-project and Release recipe threads were listed as discussions. At
+ * startup (idempotent): cross-project and recipe threads are marked as system threads; each discussion made for a
+ * request is archived (kept, readable) and its pending requests move to the home a new one would get (holders,
+ * shown under Needs you), so they stay answerable. Returns how many discussions it archived.
+ */
+export function archiveSystemDiscussions(): number {
+  return tx(() => {
+    run("UPDATE tasks SET system_thread = 'peer' WHERE system_thread IS NULL AND id IN (SELECT task_id FROM project_threads)");
+    run("UPDATE tasks SET system_thread = 'recipe' WHERE system_thread IS NULL AND id IN (SELECT discussion_id FROM recipe_threads)");
+    // Made for a request: titled from it and created with it (homeFor, or homeRequests dating it from the request).
+    const made = all(
+      `SELECT t.* FROM tasks t WHERE t.kind = 'discussion' AND t.state != 'archived' AND ${NOT_HOLDER('t.')} AND t.origin = 'director'
+         AND EXISTS (SELECT 1 FROM inbox i WHERE i.task_id = t.id AND t.title = substr(i.title, 1, 160) AND abs(i.created_at - t.created_at) < 2000)`,
+    );
+    for (const d of made) {
+      for (const r of all(`SELECT * FROM inbox WHERE task_id = ? AND status IN ('held', ${PENDING_SQL.slice(1)}`, d.id)) {
+        const agent = r.agent_id ? getAgent(r.agent_id) : undefined;
+        editRequest(r.id, { taskId: homeFor(r.project_id, agent, r.kind, r.title, undefined, r.created_at).id });
+      }
+      run("UPDATE tasks SET state = 'archived', updated_at = ? WHERE id = ?", now(), d.id);
+      addTaskMessage(getTask(d.id)!, HELM, 'Helm archived this: discussions now start only from you. Its open requests moved to Needs you.', 'state');
+    }
+    return made.length;
+  });
 }
 
 /** The project's settled discussion holding requests answered in the old Inbox, created on first use. */
@@ -304,15 +339,17 @@ function archiveFor(projectId: string, since: number): Row {
  * requests: the cross-project "Needs you" list. `view` renders a row as its own list does.
  */
 export function needingResponse(view: (t: Row) => Row, projectId?: string): { projects: Row[]; count: number } {
-  const rows = all(
-    `SELECT t.*, MAX(i.blocking) AS b, MIN(i.created_at) AS first_at FROM tasks t JOIN inbox i ON i.task_id = t.id JOIN projects p ON p.id = t.project_id
-     WHERE i.status = 'open' AND p.archived = 0 ${projectId ? 'AND p.id = ?' : ''} GROUP BY t.id ORDER BY b DESC, first_at`,
-    ...(projectId ? [projectId] : []),
-  );
+  // The homes of the open requests (openRequestRows: the same list as the global Home's), blocking first, then oldest.
+  const homes = new Map<string, { b: number; first: number }>();
+  for (const r of openRequestRows({ projectId })) {
+    if (!r.home_id) continue;
+    const h = homes.get(r.home_id) ?? { b: 0, first: Infinity };
+    homes.set(r.home_id, { b: Math.max(h.b, Number(r.blocking)), first: Math.min(h.first, Number(r.created_at)) });
+  }
+  const rows = [...homes].sort((a, b) => b[1].b - a[1].b || a[1].first - b[1].first).map(([id]) => get('SELECT * FROM tasks WHERE id = ?', id)).filter((t): t is Row => !!t);
   const projects = new Map<string, Row>();
   let count = 0;
-  for (const r of rows) {
-    const { b: _b, first_at: _f, ...t } = r;
+  for (const t of rows) {
     const v = view(t);
     count += v.needs_response;
     let p = projects.get(t.project_id);
@@ -363,7 +400,24 @@ export function fileNeeds(task: Row, agentId: string, text: string, options?: { 
   return `Filed it as a ${question ? 'question' : 'to-do'} on ${taskRef(task)} (request ${id}), so it shows under Needs response. ${steps ? 'Its numbered steps were moved into the to-do as a list. ' : ''}Next time a request has more than one step, file it with ask_user kind "action" and steps as a numbered list instead.`;
 }
 
-/** A request was answered or dismissed: the task it carried a need for no longer needs it. */
-export function needsAnswered(requestId: string) {
-  run('UPDATE tasks SET needs_from_user = NULL, needs_request_id = NULL WHERE needs_request_id = ?', requestId);
+/** A request was answered or dismissed: the task it carried a need for no longer needs it (reqstate.ts). */
+export { needsAnswered };
+
+// ---------- answers given outside the request ----------
+
+export const OPEN_ASKS_TAG = '<helm-note kind="open-requests">';
+
+/**
+ * The user wrote to an agent (the conversation, a thread) while questions or to-dos it filed are open: the message is
+ * delivered with a note naming them, so an answer given in words settles its request (withdraw_request with answer)
+ * instead of leaving it open under Needs response. Not for the user's answer to a request itself.
+ */
+export function openAsksNote(agentId: string, from: { kind: string }, text: string): string {
+  if (from.kind !== 'user' || text.trimStart().startsWith('<user-answer')) return '';
+  const rows = all("SELECT id, title FROM inbox WHERE agent_id = ? AND status = 'open' AND kind IN ('question', 'action') ORDER BY created_at DESC LIMIT 5", agentId);
+  if (!rows.length) return '';
+  return (
+    `\n\n${OPEN_ASKS_TAG}Still open for the user: ${rows.map((r) => `"${r.title}" (${r.id})`).join('; ')}. ` +
+    'If this message answers or settles one, close it now with withdraw_request: the request, a one-line reason, and answer (what they said), so it leaves Needs response. Leave the others.</helm-note>'
+  );
 }

@@ -284,14 +284,17 @@ CREATE INDEX IF NOT EXISTS reports_task ON reports(task_id);
 `);
 
 /** Add a column to a table created by an older version, once. */
-function addColumn(table: string, column: string, decl: string) {
+/** Returns true when this call added it (so a one-time backfill runs once, in one process). */
+export function addColumn(table: string, column: string, decl: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-  if (cols.some((c) => c.name === column)) return;
+  if (cols.some((c) => c.name === column)) return false;
   try {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+    return true;
   } catch (err) {
     // The runner and the web service start together on one database: the other may have added it meanwhile.
     if (!/duplicate column name/i.test(String((err as Error).message))) throw err;
+    return false;
   }
 }
 // The host an agent's own process runs on; null means this machine. Separate from the hosts it uses over SSH.
@@ -332,6 +335,8 @@ addColumn('task_messages', 'event_id', 'INTEGER');
 addColumn('task_messages', 'interject', 'INTEGER NOT NULL DEFAULT 0');
 // The director's post in an open discussion proposing its conclusion: it shows a Conclude button (discussions.ts).
 addColumn('task_messages', 'conclude', 'INTEGER NOT NULL DEFAULT 0');
+// A thread's pages are read newest first by time (tasks.ts timelinePage).
+db.exec('CREATE INDEX IF NOT EXISTS task_messages_task_ts ON task_messages(task_id, created_at)');
 // A discussion opened to find the Spec entry for a task ("No Spec entry · Discuss", specdiscuss.ts): that task's id.
 addColumn('tasks', 'about_task', 'TEXT');
 // The "## Done when" items an agent ticked (update_task done_when): JSON array of 1-based numbers (taskstatus.ts).
@@ -368,6 +373,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS preview_versions (
 )`);
 db.exec('CREATE INDEX IF NOT EXISTS preview_versions_preview ON preview_versions(preview_id, version)');
 db.exec('CREATE INDEX IF NOT EXISTS preview_versions_old ON preview_versions(old_id)');
+// How each version was captured (server/previews.ts PreviewRecipe), JSON.
+addColumn('previews', 'recipe', 'TEXT');
+addColumn('preview_versions', 'recipe', 'TEXT');
 // A host's last live sample (hoststats.ts): CPU, memory, disk and GPUs as JSON; null when offline or unknown.
 addColumn('hosts', 'stats', 'TEXT');
 // A task's parts: each piece of work folded into it and its source (taskparts.ts).
@@ -385,16 +393,21 @@ db.exec('CREATE INDEX IF NOT EXISTS task_parts_task ON task_parts(task_id, posit
 // HANDOFF.md: its modified time when the user last sent it to the director or dismissed it (server/handoff.ts).
 addColumn('projects', 'handoff_seen', 'INTEGER');
 // Projects are listed in an order the user sets (drag to reorder), never by activity. Upgrading starts from creation order.
-if (!(db.prepare('PRAGMA table_info(projects)').all() as { name: string }[]).some((c) => c.name === 'position')) {
-  db.exec('ALTER TABLE projects ADD COLUMN position INTEGER NOT NULL DEFAULT 0');
+if (addColumn('projects', 'position', 'INTEGER NOT NULL DEFAULT 0')) {
   db.exec('UPDATE projects SET position = 1 + (SELECT COUNT(*) FROM projects q WHERE q.created_at < projects.created_at OR (q.created_at = projects.created_at AND q.id < projects.id))');
 }
 // A standing discussion that collects one agent's permission requests while it has no task (server/requests.ts).
 addColumn('tasks', 'requests_agent_id', 'TEXT');
 // 1 on the settled discussion that keeps a project's requests answered in the old Inbox before they had a task.
 addColumn('tasks', 'inbox_archive', 'INTEGER NOT NULL DEFAULT 0');
+// A thread that is not a discussion (server/requests.ts SystemThread): 'helm' (Helm's requests holder), 'peer', 'recipe'.
+addColumn('tasks', 'system_thread', 'TEXT');
 db.exec(`
 CREATE INDEX IF NOT EXISTS tasks_kind ON tasks(project_id, kind);
+-- Paged lists of a project's closed tasks and past agents, newest first (server/pages.ts).
+CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(project_id, kind, updated_at);
+CREATE INDEX IF NOT EXISTS agents_updated ON agents(project_id, updated_at);
+CREATE INDEX IF NOT EXISTS previews_created ON previews(created_at);
 CREATE INDEX IF NOT EXISTS task_messages_event ON task_messages(event_id);
 CREATE TABLE IF NOT EXISTS discussion_tasks (
   discussion_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -455,6 +468,8 @@ CREATE TABLE IF NOT EXISTS check_runs (
   finished_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS check_runs_commit ON check_runs(project_id, commit_sha);`);
+// A project's own pattern for its guard's "not starting, low disk" line (set_checks disk_pattern); see projectchecks.ts noDisk.
+addColumn('project_checks', 'disk_pattern', 'TEXT');
 // Builder mode (server/builder.ts): tasks the builder finished, until the batch record covers them; and a
 // task's risky mark (1 marked, 0 marked not risky, NULL judged from its text).
 // Builder is every project's default work mode. The update before this one recorded Team for every project that
@@ -552,6 +567,16 @@ db.exec(`CREATE TABLE IF NOT EXISTS task_watch (
   stall_asked INTEGER NOT NULL DEFAULT 0,
   user_stall_at INTEGER
 )`);
+// Hung mid-turn (watchdog.ts): when Helm poked the silent agent (hung_at, hung_agent), and when it was still silent
+// after that and the task was marked Stuck (stuck_at), with the time it went silent (silent_since).
+// Idle builder (watchdog.ts builderNudge): how often Helm woke a builder that ended a turn with open worklist items and
+// nothing pending (at most NUDGES per task), and when it last did.
+addColumn('task_watch', 'nudges', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('task_watch', 'nudge_at', 'INTEGER');
+addColumn('task_watch', 'hung_at', 'INTEGER');
+addColumn('task_watch', 'hung_agent', 'TEXT');
+addColumn('task_watch', 'stuck_at', 'INTEGER');
+addColumn('task_watch', 'silent_since', 'INTEGER');
 // Sentences an agent was already told about by askcheck.ts (a prose-only ask), so a restart does not note them again.
 db.exec(`CREATE TABLE IF NOT EXISTS user_ask_notes (
   agent_id TEXT NOT NULL,
@@ -725,6 +750,8 @@ if (!tasksHadImportance) {
 // entry (doc_history_items), a loose one a settled discussion; doc_conversions records where each went. A journal
 // entry may name the Spec entry it concerns (journal.doc_id), and then shows in that entry's history.
 addColumn('journal', 'doc_id', 'TEXT');
+// A decision recorded without changing its entry says why the Spec already says it (journal.ts spec_already).
+addColumn('journal', 'spec_note', "TEXT NOT NULL DEFAULT ''");
 db.exec(`
 CREATE TABLE IF NOT EXISTS doc_history_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -756,6 +783,8 @@ CREATE INDEX IF NOT EXISTS journal_doc ON journal(doc_id);
 addColumn('tasks', 'became_task_at', 'INTEGER');
 // Days without activity after which an open discussion shows as cold; null uses the server default (HELM_COLD_DAYS, 14).
 addColumn('projects', 'cold_days', 'INTEGER');
+// The GitHub repository ("owner/name") set by hand in Setup, for a checkout whose origin does not name it (github.ts).
+addColumn('projects', 'github_repo', 'TEXT');
 // Old ids that now resolve to another row: a separate task merged into the discussion it came from.
 db.exec(`
 CREATE TABLE IF NOT EXISTS task_aliases (
@@ -821,7 +850,8 @@ CREATE INDEX IF NOT EXISTS permission_rules_agent ON permission_rules(agent_id, 
 
 // Sessions (server/sessions.ts): windows of time when the owner was working with the director, detected from what
 // they do through the API. The stretch between two sessions is an away period; it has no row of its own: its summary
-// is kept on the session that ended it (away_summary). summary_by / away_summary_by: 'director' or 'auto'.
+// is kept on the session that ended it (away_summary). summary_by / away_summary_by: 'helm' (Helm's
+// record), 'auto' (a plain line: nothing to list) or 'director' (the record with the director's addition under it).
 db.exec(`
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
@@ -1028,6 +1058,20 @@ for (const r of db.prepare("SELECT project_id FROM project_settings WHERE key = 
   db.prepare("INSERT INTO journal (project_id, agent_id, kind, phase, title, body, ts) VALUES (?, NULL, 'decision', '', 'Work now runs in builder mode', 'Team mode was retired: one builder takes the queue, and the area agents finish what they have first.', ?)").run(r.project_id, at);
 }
 db.exec("DELETE FROM project_settings WHERE key = 'work_mode'");
+// One-time: director contexts above the 250k default (500k, the model's whole window) go back to it, as the user
+// chose. A marker row makes it run once; later explicit choices of a larger context are kept.
+db.exec('CREATE TABLE IF NOT EXISTS one_time_migrations (key TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+export function migrateDirectorContext250k(): void {
+  if (db.prepare("SELECT 1 FROM one_time_migrations WHERE key = 'director_context_250k'").get()) return;
+  const at = Date.now();
+  const rows = db.prepare("SELECT project_id FROM project_settings WHERE key = 'director_context' AND value IN ('500000', 'model')").all() as { project_id: string }[];
+  for (const r of rows) {
+    db.prepare("INSERT INTO journal (project_id, agent_id, kind, phase, title, body, ts) VALUES (?, NULL, 'note', '', ?, '', ?)").run(r.project_id, 'Director context set to 250k, as the user chose', at);
+  }
+  db.exec("DELETE FROM project_settings WHERE key = 'director_context' AND value IN ('500000', 'model')");
+  db.prepare("INSERT INTO one_time_migrations (key, at) VALUES ('director_context_250k', ?)").run(at);
+}
+migrateDirectorContext250k();
 addColumn('agents', 'knowledge_seen', 'TEXT');
 // complete_task asked this agent once to record what it learned (knowledge.ts, finishNudge).
 addColumn('agents', 'knowledge_asked', 'INTEGER');
@@ -1040,6 +1084,16 @@ addColumn('projects', 'mode', "TEXT NOT NULL DEFAULT 'running'");
 addColumn('projects', 'mode_since', 'INTEGER');
 addColumn('projects', 'mode_note', "TEXT NOT NULL DEFAULT ''");
 addColumn('projects', 'mode_data', "TEXT NOT NULL DEFAULT '{}'");
+// Every change of a project's mode, kept by a trigger so no code path misses one (telemetry counts queued time only while work may run).
+db.exec(`CREATE TABLE IF NOT EXISTS project_mode_log (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, mode TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS project_mode_log_project ON project_mode_log(project_id, at);`);
+if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'project_mode_log_t'").get()) {
+  // History before the log is unknown: each project not running now is taken as in that mode since its mode_since.
+  db.exec(`INSERT INTO project_mode_log (project_id, mode, at) SELECT id, mode, COALESCE(mode_since, created_at) FROM projects WHERE mode <> 'running';
+  CREATE TRIGGER project_mode_log_t AFTER UPDATE OF mode ON projects WHEN OLD.mode IS NOT NEW.mode BEGIN
+    INSERT INTO project_mode_log (project_id, mode, at) VALUES (NEW.id, NEW.mode, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER));
+  END;`);
+}
 // Which mode change this agent was last told about ("mode@since"), so each agent hears of a change once.
 addColumn('agents', 'mode_seen', 'TEXT');
 // A builder's SDK subagent (subagents.ts): the Agent call it runs for, its tier, and whether it runs in the background.
@@ -1051,6 +1105,15 @@ addColumn('builder_batch', 'subagents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('host_claims', 'heavy', 'INTEGER NOT NULL DEFAULT 0');
 // When an agent was asked to save before its context is summarised; cleared by the summary (contextsave.ts).
 addColumn('agents', 'save_asked_at', 'INTEGER');
+// A builder's window (contextsave.ts): the context its session started at, when it was asked for its restart note, the note.
+addColumn('agents', 'window_base', 'INTEGER');
+addColumn('agents', 'restart_asked_at', 'INTEGER');
+addColumn('agents', 'restart_note', 'TEXT');
+// The agent chose its restart (fresh_context) rather than reaching the window; the meter's turn count and, for a
+// director, when its session's figures start (meter.ts).
+addColumn('agents', 'restart_chosen', 'INTEGER');
+addColumn('agents', 'meter_turn', 'INTEGER');
+addColumn('agents', 'meter_since', 'INTEGER');
 // When the agent last set its own status line (report_status): a line set after its current tool started wins over
 // the line Helm derives from that tool (busy.ts liveLine).
 addColumn('agents', 'status_at', 'INTEGER');
@@ -1194,6 +1257,11 @@ addColumn('token_usage', 'work_in', 'INTEGER');
 addColumn('token_usage', 'work_out', 'INTEGER');
 // The context the agent's last call of the turn held (contextsave.ts contextOf): what each call of the next turn re-reads.
 addColumn('token_usage', 'context', 'INTEGER');
+// The context the row's calls re-sent (cache reads and re-written context): its own figure, never added to work.
+addColumn('token_usage', 'resent', 'INTEGER');
+// A builder's starting size: its first call's whole context (usage.ts noteStartContext); a task keeps its first builder's.
+addColumn('agents', 'start_context', 'INTEGER');
+addColumn('tasks', 'start_context', 'INTEGER');
 
 // Releases (releases.ts): a project's release recipe (what it builds and how it publishes) and its releases, each
 // with its change log, the tasks in it and the files built for it (under artifacts/releases/<project>/<release>/).
@@ -1247,6 +1315,115 @@ CREATE TABLE IF NOT EXISTS release_artifacts (
 );
 CREATE INDEX IF NOT EXISTS release_artifacts_release ON release_artifacts(release_id);
 `);
+
+// What a task taught us (discoveries.ts): findings and dead ends its agents recorded with note_discovery. Before the
+// search schema below, whose views and triggers read it.
+db.exec(`
+CREATE TABLE IF NOT EXISTS task_discoveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  agent_id TEXT,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  link TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_discoveries_task ON task_discoveries(task_id);
+CREATE INDEX IF NOT EXISTS task_discoveries_agent ON task_discoveries(agent_id);
+`);
+
+// The project glossary (glossary.ts): terms, every wording that resolves to one (name, acronym, aliases; unique per
+// project, lower case), what happened to each, and merged terms' old ids. Before the search schema, whose views read it.
+db.exec(`
+CREATE TABLE IF NOT EXISTS terms (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  meaning TEXT NOT NULL DEFAULT '',
+  acronym TEXT NOT NULL DEFAULT '',
+  aliases TEXT NOT NULL DEFAULT '[]',
+  links TEXT NOT NULL DEFAULT '[]',
+  proposed INTEGER NOT NULL DEFAULT 0,
+  noted INTEGER NOT NULL DEFAULT 1,
+  uses INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS terms_project ON terms(project_id);
+CREATE TABLE IF NOT EXISTS term_keys (
+  project_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  term_id TEXT NOT NULL REFERENCES terms(id) ON DELETE CASCADE,
+  PRIMARY KEY (project_id, key)
+);
+CREATE INDEX IF NOT EXISTS term_keys_term ON term_keys(term_id);
+CREATE TABLE IF NOT EXISTS term_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  term_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  who TEXT NOT NULL,
+  agent_id TEXT,
+  thread_id TEXT,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS term_history_term ON term_history(term_id);
+CREATE TABLE IF NOT EXISTS term_redirects (
+  old_id TEXT PRIMARY KEY,
+  term_id TEXT NOT NULL
+);
+`);
+
+// The project.s tools (projecttools.ts): cards for what a project built for repeated use, their runs (each the task it
+// filed) and what happened to each. Before the search schema, whose views read project_tools.
+db.exec(`
+CREATE TABLE IF NOT EXISTS project_tools (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT '',
+  when_to_use TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'command',
+  command TEXT NOT NULL DEFAULT '',
+  folder TEXT NOT NULL DEFAULT '',
+  host TEXT NOT NULL DEFAULT '',
+  duration TEXT NOT NULL DEFAULT '',
+  steps TEXT NOT NULL DEFAULT '',
+  produces TEXT NOT NULL DEFAULT '',
+  task_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS project_tools_name ON project_tools(project_id, name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS project_tool_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  topic TEXT NOT NULL DEFAULT '',
+  who TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_tool_runs_tool ON project_tool_runs(tool_id, at);
+CREATE TABLE IF NOT EXISTS project_tool_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  who TEXT NOT NULL,
+  agent_id TEXT,
+  thread_id TEXT,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS project_tool_history_tool ON project_tool_history(tool_id);
+`);
+// A command tool (projecttoolsjob.ts): its output files, and its runs run by Helm with no agent: kind "command", the
+// job and workspace, its state (starting, queued, running, done, failed), the error and the preview posted. task_id is
+// then the task it ran inside, or empty.
+addColumn('project_tools', 'outputs', "TEXT NOT NULL DEFAULT ''");
+for (const [c, d] of [['kind', "TEXT NOT NULL DEFAULT 'task'"], ['status', "TEXT NOT NULL DEFAULT ''"], ['job_id', 'TEXT'], ['workspace_id', 'TEXT'], ['error', "TEXT NOT NULL DEFAULT ''"], ['preview_id', 'TEXT'], ['finished_at', 'INTEGER']]) addColumn('project_tool_runs', c, d);
 
 // The ranked search's full-text index (searchschema.ts): its tables always; its views and triggers whenever their
 // version is newer than the database's, which also empties the index for searchindex.ts to build again in the
@@ -1305,7 +1482,8 @@ export function tx<T>(fn: () => T): T {
     slow(t, `transaction from ${new Error().stack?.split('\n')[2]?.trim() ?? '?'}`);
     return out;
   } catch (err) {
-    db.exec('ROLLBACK');
+    // SQLite rolls back by itself on SQLITE_FULL and similar; a second ROLLBACK would throw and mask the real error.
+    if (db.isTransaction) db.exec('ROLLBACK');
     throw err;
   }
 }
@@ -1639,7 +1817,7 @@ CREATE TABLE IF NOT EXISTS project_threads (
   task_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
   peer_project_id TEXT NOT NULL,
-  -- the peer's side; NULL until a first message reaches it (a work request waits for the user's Allow)
+  -- the peer's side; NULL until a first message reaches it
   peer_task_id TEXT,
   -- 1: this side started the thread ("To <peer>"); 0: it arrived ("From <peer>")
   started_here INTEGER NOT NULL DEFAULT 0,
@@ -1650,6 +1828,10 @@ CREATE TABLE IF NOT EXISTS project_threads (
 );
 CREATE INDEX IF NOT EXISTS project_threads_project ON project_threads(project_id, peer_project_id);
 `);
+// Shrink (specwork.ts): the entries in force when a pass started, and the count the director was last asked at.
+addColumn('spec_work', 'entries', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('projects', 'shrink_noted', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('projects', 'shrink_noted_at', 'INTEGER NOT NULL DEFAULT 0');
 // A builder Helm started fresh for one task (dispatch.ts), as opposed to the standing Builder that held the queue
 // before (closed once its last task finishes) and the area agents of team mode.
 addColumn('agents', 'per_task', 'INTEGER NOT NULL DEFAULT 0');
@@ -1692,6 +1874,27 @@ CREATE TABLE IF NOT EXISTS idea_cards (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idea_cards_project ON idea_cards(project_id);
+-- The Project map (map.ts) on the Ideas canvas: where the user dragged a Spec entry or a task tile (cleared by
+-- Auto-arrange), arrows the user drew between any two items (cards, frames, entries, tasks), and the since-filter.
+CREATE TABLE IF NOT EXISTS map_pins (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  x REAL NOT NULL, y REAL NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS idea_arrows (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  from_id TEXT NOT NULL,
+  to_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idea_arrows_project ON idea_arrows(project_id);
+CREATE TABLE IF NOT EXISTS map_prefs (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  since TEXT NOT NULL DEFAULT '7d'
+);
 `);
 // Claude accounts (accounts.ts): the main login and extra ones, each with its own config folder under
 // HELM_DATA/accounts/<name>. A project runs every agent on its primary (projects.account, NULL = main) and moves to its
@@ -1709,3 +1912,110 @@ addColumn('projects', 'account', 'TEXT');
 addColumn('projects', 'account_fallbacks', "TEXT NOT NULL DEFAULT '[]'");
 // The account a turn ran on (NULL: the main one, and every row from before accounts).
 addColumn('token_usage', 'account', 'TEXT');
+// Work requests between projects go straight through (crossproject.ts): an Allow / Decline request left from before is
+// closed as delivered, so none lingers in Needs you.
+db.prepare("UPDATE inbox SET status = 'answered', answer = 'Delivered', answered_at = ? WHERE status IN ('open', 'held') AND kind = 'question' AND payload LIKE '%\"xwork\"%'").run(Date.now());
+// Shared resources on hosts and one queue across projects (hosts.ts, "Resources and leases"). A host's resources
+// (e.g. gpu, 1 slot) besides the heavy-job slot every host has; resources_declared: the user set the list (a GPU seen
+// in a sample adds gpu only to a host whose list was never set). A claim on a resource is a lease (expires_at, renewed
+// while a command bound to it runs; idle_since: when its agent last had nothing running). The queue is FIFO per host
+// and resource.
+db.exec(`
+CREATE TABLE IF NOT EXISTS host_resources (
+  host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slots INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (host_id, name)
+);
+CREATE TABLE IF NOT EXISTS resource_queue (
+  id TEXT PRIMARY KEY,
+  host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  resource TEXT NOT NULL,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  task_id TEXT,
+  activity TEXT NOT NULL DEFAULT '',
+  lease_ms INTEGER NOT NULL,
+  asked_at INTEGER NOT NULL,
+  seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resource_queue_slot ON resource_queue(host_id, resource, seq);
+CREATE INDEX IF NOT EXISTS resource_queue_agent ON resource_queue(agent_id);
+`);
+addColumn('hosts', 'resources_declared', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('host_claims', 'resource', 'TEXT');
+addColumn('host_claims', 'task_id', 'TEXT');
+addColumn('host_claims', 'lease_ms', 'INTEGER');
+addColumn('host_claims', 'expires_at', 'INTEGER');
+addColumn('host_claims', 'idle_since', 'INTEGER');
+// Taken by Helm for one command (hostjobs.ts): released when its commands end, unlike a claim_host lease.
+addColumn('host_claims', 'auto', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('resource_queue', 'auto', 'INTEGER NOT NULL DEFAULT 0');
+// Heavy claims from before are leases on the heavy slot.
+db.prepare("UPDATE host_claims SET resource = 'heavy' WHERE heavy = 1 AND resource IS NULL").run();
+// Phantom token rows (usage.ts turnDelta): a turn whose session's running total had restarted recorded the whole new
+// total (34-39M for a turn that sent 2M). A row more than 5M over what its calls sent (resent + work_in + work_out; a
+// turn row without resent: work_in + work_out) is brought down to its work plus one re-write of its context, at most
+// that bound. Idempotent: a repaired row is within its bound.
+export function repairPhantomUsage() {
+  db.prepare(`UPDATE token_usage SET tokens = MIN(COALESCE(resent, 0) + work_in + COALESCE(work_out, 0), work_in + COALESCE(work_out, 0) + COALESCE(context, 0))
+    WHERE work_in IS NOT NULL AND (resent IS NOT NULL OR COALESCE(who, '') <> 'subagent')
+      AND tokens - (COALESCE(resent, 0) + work_in + COALESCE(work_out, 0)) > 5000000`).run();
+}
+repairPhantomUsage();
+// Haiku checks (haiku.ts): one row per call of haikuDecide, with what it decided and what it cost. outcome is filled in
+// later by the caller: 'agreed' (the verdict stood), 'overridden' (someone decided otherwise) or 'unknown'; NULL until
+// then. Telemetry's hit rate is agreed / (agreed + overridden).
+db.exec(`
+CREATE TABLE IF NOT EXISTS haiku_decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL,
+  confidence REAL,
+  reason TEXT NOT NULL DEFAULT '',
+  tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  ms INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS haiku_decisions_project ON haiku_decisions(project_id, created_at);
+CREATE INDEX IF NOT EXISTS haiku_decisions_subject ON haiku_decisions(kind, subject_id);
+`);
+// GPT through the Codex CLI (codex.ts): one row per call of codexCall. outcome: 'ok', 'limit' (the ChatGPT plan's usage
+// limit), 'not_signed_in', 'timeout' or 'error'. Tokens are what Codex reported for the turn (0 when it reported none).
+db.exec(`
+CREATE TABLE IF NOT EXISTS gpt_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  subject_id TEXT NOT NULL DEFAULT '',
+  outcome TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  ms INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gpt_calls_project ON gpt_calls(project_id, created_at);
+CREATE INDEX IF NOT EXISTS gpt_calls_subject ON gpt_calls(subject_id);
+`);
+
+// GPT builders (server/gptbuilder.ts): the backend an agent runs on ('gpt', or NULL for Claude), the one the user chose
+// for a task ('gpt', 'claude', or NULL for the project's builder model), and when GPT's plan was last out of usage.
+addColumn('agents', 'backend', 'TEXT');
+addColumn('tasks', 'backend', 'TEXT');
+db.exec(`
+CREATE TABLE IF NOT EXISTS gpt_limit (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  limited_until INTEGER NOT NULL,
+  limited_at INTEGER NOT NULL,
+  message TEXT NOT NULL DEFAULT ''
+);
+`);

@@ -1,5 +1,5 @@
 import { SCRATCH } from './testenv.ts';
-// Builders (builder.ts; dispatch.ts has its own tests): review only when marked, the hold, usage by who, the user's
+// Builders (builder.ts; dispatch.ts has its own tests): no review option, the hold, usage by who, the user's
 // queue actions, a new project's roles. `node --test server/builder.test.ts`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,21 +43,16 @@ const agent = (id: string) => db.get('SELECT * FROM agents WHERE id = ?', id)!;
 const batchRecords = (projectId: string) => db.all("SELECT title, body FROM journal WHERE project_id = ? AND title LIKE 'Batch:%' ORDER BY id", projectId);
 const settle = () => new Promise((r) => setTimeout(r, 20));
 
-test('review is opt-in: only a task marked for review is reviewed, whatever its text names', async () => {
-  for (const text of ['Change server/runtime.ts session start.', 'Touch releases.ts', 'nix/live-update.sh', 'Rotate the API credentials']) {
-    assert.equal(b.isRisky({ title: 'x', description: text }), false, text);
-  }
-  assert.equal(b.isRisky({ title: 'Rename a button', description: '', risky: 1 }), true);
-  assert.equal(b.isRisky({ title: 'Touch releases.ts', description: '', risky: 0 }), false);
+test('no reviews: the old review and risky options are accepted and ignored', async () => {
   const { project, call } = setup();
   const plain = await call('create_task', { title: 'Tidy server/runtime.ts comments', description: 'In server/runtime.ts and releases.ts.', state: 'waiting' });
   const flagged = await call('create_task', { title: 'Change the update path', description: 'nix/live-update.sh', state: 'waiting', review: true });
   assert.ok(!plain.error && !flagged.error, plain.text + flagged.text);
   const row = (title: string) => db.get('SELECT * FROM tasks WHERE project_id = ? AND title = ?', project.id, title)!;
-  assert.equal(row('Change the update path').risky, 1);
-  // risky stays accepted as the old name.
-  await call('update_task', { task: row('Tidy server/runtime.ts comments').id, risky: true });
-  assert.equal(row('Tidy server/runtime.ts comments').risky, 1);
+  assert.equal(row('Change the update path').risky, null);
+  const upd = await call('update_task', { task: row('Tidy server/runtime.ts comments').id, risky: true, review: true });
+  assert.ok(!upd.error, upd.text);
+  assert.equal(row('Tidy server/runtime.ts comments').risky, null);
 });
 
 test('a hold (wind down, stop, low disk): no builder starts for Scheduled work', async () => {

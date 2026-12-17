@@ -5,6 +5,7 @@ import { searchIndexReady } from './searchindex.ts';
 import { getSetting } from './settings.ts';
 import { changedFiles, globMatch } from './tilescope.ts';
 import { addTaskMessage } from './tasks.ts';
+import { touchesOf } from './subagents.ts';
 
 /**
  * New work that may affect a running task: when the director creates a task, changes its title or description, or a
@@ -17,6 +18,10 @@ import { addTaskMessage } from './tasks.ts';
  * What counts: the same Spec entry (doc links), the same files (paths named in the new task's description, or its
  * own changed files, against the other task's changed files from its worktree or branch), or a strong search match
  * (rankedsearch.ts relatedItems; RELATIVE_MIN of the task's own score, as related.ts).
+ *
+ * Only a pair whose files overlap is put to the director: the new task's touches (else the paths its text names), and
+ * its own changed files, against the running task's touches and changed files. A pair sharing no files is answered by
+ * Helm itself ("No shared files", how 'auto'), one line in both threads; the director is not asked.
  */
 
 export const AFFECTS_MAX = 5;
@@ -55,21 +60,19 @@ export async function findAffected(t: Row): Promise<Affected[]> {
   if (!others.length) return [];
   const why = new Map<string, string>();
   // The same Spec entry.
-  const mine = new Set(docsOf(t.id));
-  if (mine.size) {
+  const myDocs = new Set(docsOf(t.id));
+  if (myDocs.size) {
     for (const o of others) {
-      const shared = docsOf(o.id).find((d) => mine.has(d));
+      const shared = docsOf(o.id).find((d) => myDocs.has(d));
       if (shared && !why.has(o.id)) why.set(o.id, `shares Spec entry [[${shared}]]`);
     }
   }
   // The same files.
-  const paths = namedPaths(`${t.title}\n${t.description ?? ''}`);
-  const files = t.state === 'active' ? await ownFiles(t) : [];
-  if (paths.length || files.length) {
+  const mine = await filesOf(t, true);
+  if (mine.length) {
     for (const o of others) {
       if (why.has(o.id)) continue;
-      const theirs = await ownFiles(o);
-      const hit = theirs.find((f) => files.includes(f) || paths.some((p) => p === f || globMatch(p, f)));
+      const hit = sharedFile(mine, await filesOf(o, false));
       if (hit) why.set(o.id, `both touch ${hit}`);
     }
   }
@@ -95,10 +98,20 @@ export async function affectsText(t: Row | undefined): Promise<string> {
   if (!t || t.kind !== 'task' || !affectsOn(t.project_id)) return '';
   const found = await findAffected(t);
   const lines: string[] = [];
-  for (const { task: o, reason } of found) {
-    const pair = get('SELECT * FROM affect_pairs WHERE task_id = ? AND affected_id = ?', t.id, o.id);
+  const mine = await filesOf(t, true);
+  for (const { task: o, reason: why } of found) {
+    let pair = get('SELECT * FROM affect_pairs WHERE task_id = ? AND affected_id = ?', t.id, o.id);
     if (pair?.answered_at) continue;
-    if (!pair) run('INSERT INTO affect_pairs (task_id, affected_id, project_id, reason, shown_at) VALUES (?,?,?,?,?)', t.id, o.id, t.project_id, reason, now());
+    const hit = sharedFile(mine, await filesOf(o, false));
+    const reason = hit && !why.startsWith('both touch') ? `${why}; both touch ${hit}` : why;
+    if (!pair) {
+      run('INSERT INTO affect_pairs (task_id, affected_id, project_id, reason, shown_at) VALUES (?,?,?,?,?)', t.id, o.id, t.project_id, reason, now());
+      pair = get('SELECT * FROM affect_pairs WHERE task_id = ? AND affected_id = ?', t.id, o.id)!;
+    }
+    if (!hit) {
+      answer(pair, 'auto', `No shared files: [[${t.id}]] may relate to [[${o.id}]] (${why}), but they touch different files, so Helm did not pass it on.`);
+      continue;
+    }
     const driver = o.driver_agent_id ? get('SELECT name FROM agents WHERE id = ?', o.driver_agent_id)?.name : null;
     lines.push(`- [[${o.id}]] (${driver ?? 'no driver'}, ${reason})`);
   }
@@ -106,8 +119,25 @@ export async function affectsText(t: Row | undefined): Promise<string> {
   return `\n\nMay affect running work:\n${lines.join('\n')}\nFor each, tell its agent with message_agent, naming [[${t.id}]] in the message, or record why not with affects_ack.`;
 }
 
+/** The files a task touches: its touches list (the new task: else the paths its text names) and its own changed files. */
+async function filesOf(t: Row, isNew: boolean): Promise<string[]> {
+  const own = touchesOf(t);
+  const named = isNew && !own.length ? namedPaths(`${t.title}\n${t.description ?? ''}`) : [];
+  const changed = !isNew || t.state === 'active' ? await ownFiles(t) : [];
+  return [...new Set([...own, ...named, ...changed])];
+}
+
+/** The first file two lists share (either side may name a glob or a folder), or null. */
+export function sharedFile(a: string[], b: string[]): string | null {
+  for (const x of a) for (const y of b) {
+    if (x === y || globMatch(x, y)) return y;
+    if (globMatch(y, x)) return x;
+  }
+  return null;
+}
+
 const HELM = { author: 'system' as const, name: 'Helm' };
-function answer(pair: Row, how: 'told' | 'ack', line: string, note = '') {
+function answer(pair: Row, how: 'told' | 'ack' | 'auto', line: string, note = '') {
   run('UPDATE affect_pairs SET answered_at = ?, how = ?, note = ? WHERE task_id = ? AND affected_id = ?', now(), how, note, pair.task_id, pair.affected_id);
   for (const id of [pair.task_id, pair.affected_id]) {
     const t = get('SELECT * FROM tasks WHERE id = ?', id);

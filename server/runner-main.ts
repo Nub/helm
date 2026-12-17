@@ -1,18 +1,25 @@
 import { sweepAttachments } from './attachments.ts';
 import { startRevisitChecks } from './discrevisit.ts';
 import { startTestBuildSweep } from './testbuilds.ts';
-import { tellDirector } from './agents.ts';
+import { dispatchWork, tellDirector } from './agents.ts';
 import { resetEscalatedDeep } from './workrules.ts';
 import { DATA_DIR } from './config.ts';
 import { backfillTelemetry } from './telemetry.ts';
 import { get } from './db.ts';
+import { startCompileCacheGuard } from './compilecache.ts';
 import { setGuardHooks, startDiskGuard, stopDiskGuard } from './disk.ts';
 import { biggestUsers } from './diskusage.ts';
+import { startJanitor, stopJanitor } from './janitor.ts';
+import { startMemoryGroups, stopMemoryGroups } from './memgroups.ts';
+import { startReaper, stopReaper } from './reaper.ts';
 import { startHealthChecks, stopHealthChecks } from './hosts.ts';
+import { startJobPolling, stopJobPolling } from './hostjobs.ts';
+// Command tools' runs (Helm runs them with no agent): registers their starter and their jobs' end.
+import { sweepToolRuns } from './projecttoolsjob.ts';
 import { setReportNotifier, startReportPolling, stopReportPolling } from './reports.ts';
 import { recordPlannedRestart, resumeAfterUpdate } from './liveupdate.ts';
 import { recoverOnBoot, sendToAgent, shutdownAll } from './runtime.ts';
-import { createRequest, homeRequests, settleIdleHolders } from './requests.ts';
+import { archiveSystemDiscussions, createRequest, homeRequests, settleIdleHolders } from './requests.ts';
 import { startRunnerLink } from './runner.ts';
 import { survive, sweepTemporaries } from './safefs.ts';
 import { KEEP_AUTO_DAYS, pruneAutoDecisions } from './triage.ts';
@@ -22,6 +29,7 @@ import { backfillSessions, setSessionNotifier, startSessionTimer, stopSessionTim
 import { backfillTaskTiming } from './tasks.ts';
 import { notify, startNotifications, stopNotifications } from './notify.ts';
 import { startSearchIndex, stopSearchIndex } from './searchindex.ts';
+import { startEmbedIndex, stopEmbedIndex } from './embed.ts';
 import { startHistoryReduce, stopHistoryReduce } from './historyreduce.ts';
 import { seedWatches, setWatchHooks, startWatches, stopWatches } from './watches.ts';
 import { startFindingStats, stopFindingStats } from './findingstats.ts';
@@ -35,6 +43,8 @@ import { bringDashboardsInLine } from './dashrules.ts';
 import { startProgressChecks, stopProgressChecks } from './progress.ts';
 import { startWatchdog, stopWatchdog } from './watchdog.ts';
 import { startDispatch, stopDispatch } from './dispatch.ts';
+import { startMessageTags } from './haiku.ts';
+import { migrateReviewWatch, setRecurringDispatch, startRecurring, stopRecurring } from './recurring.ts';
 
 /**
  * The runner's half of Helm (server/runner.ts): the agents (runtime.ts), boot upkeep and every timer, the disk guard's
@@ -48,6 +58,8 @@ import { startDispatch, stopDispatch } from './dispatch.ts';
 const boot = (what: string, fn: () => void) => survive(what, fn, undefined);
 
 export function bootRunner() {
+  // The runner's memory apart from its agents' (server/memgroups.ts): first, so every agent starts in the agents' group.
+  startMemoryGroups();
   // Temporary files of writes a crash cut short (server/safefs.ts names them .<name>.<pid>.<random>.tmp).
   const swept = sweepTemporaries(DATA_DIR);
   if (swept) console.log(`Removed ${swept} leftover temporary file(s) from interrupted writes.`);
@@ -55,6 +67,9 @@ export function bootRunner() {
   boot('boot upkeep', () => {
     // Every request has a task or discussion to live on (idempotent; after recoverOnBoot dismissed stale permissions).
     const homed = homeRequests();
+    // Discussions Helm made for requests are archived, their open requests moved to Needs you (idempotent).
+    const archived = archiveSystemDiscussions();
+    if (archived) console.log(`Requests: archived ${archived} discussion(s) Helm had made for requests; their open requests moved to Needs you.`);
     // Standing request holders with nothing pending are settled (idempotent; later changes settle them as they happen).
     const settledHolders = settleIdleHolders();
     if (settledHolders) console.log(`Requests: settled ${settledHolders} standing request holder(s) with nothing pending.`);
@@ -86,6 +101,7 @@ export function bootRunner() {
 export function startRunner(split: boolean): () => Promise<void> {
   const link = split ? startRunnerLink() : null;
   boot('starting host checks', () => startHealthChecks());
+  boot('reading job progress', () => startJobPolling());
   setReportNotifier(tellDirector);
   boot('starting report polling', () => startReportPolling());
   // Owner edits to the Spec become planning tasks after a quiet period; pending ones survive restarts in the database.
@@ -100,6 +116,8 @@ export function startRunner(split: boolean): () => Promise<void> {
   // The ranked search's index: built in the background for data from before it, a batch at a time (server/searchindex.ts).
   // Only the runner builds it; the web service's API only asks for a rebuild (it empties the index, the runner refills it).
   boot('starting the search index', () => startSearchIndex());
+  // Its vectors for semantic search: the model runs here only, in a worker thread (server/embed.ts).
+  boot('starting the embedding index', () => startEmbedIndex());
   // Agents' history older than each project's keep period is reduced once a day (server/historyreduce.ts).
   boot('starting history reduction', () => startHistoryReduce());
   // Watches: standing conditions checked on their schedule; a trip wakes the director (server/watches.ts).
@@ -111,15 +129,25 @@ export function startRunner(split: boolean): () => Promise<void> {
   boot('starting the finding-code measure', () => startFindingStats());
   // What agents spend their time on, per project and day (server/activitystats.ts): backfilled once, then kept current.
   boot('starting the activity measure', () => startActivity());
+  // Haiku checks' first use: each message the user writes is tagged correction / repeat / brush-off / none (server/haiku.ts).
+  boot('starting Haiku message tags', () => startMessageTags());
   // Expired and revoked release download links are removed daily (server/dllinks.ts).
   boot('starting download link cleanup', () => startLinkCleanup());
   boot('starting test build cleanup', () => startTestBuildSweep());
   // Hosts' job workspaces: failed ones after a day and leftovers are removed daily (server/hostwork.ts).
   boot('starting the workspace sweep', () => startWorkspaceSweep());
+  // Command tools' runs a restart left behind fail with a plain reason (server/projecttoolsjob.ts).
+  boot('ending tool runs a restart left behind', () => void sweepToolRuns());
   boot('starting watches', () => {
     const seeded = seedWatches();
     if (seeded) console.log(`Watches: added "Time finding code" to ${seeded} project(s).`);
     startWatches();
+  });
+  // Recurring tasks: a fresh Scheduled copy when each schedule is due (server/recurring.ts).
+  setRecurringDispatch(dispatchWork);
+  boot('starting recurring tasks', () => {
+    if (migrateReviewWatch()) console.log('Recurring: moved the weekly performance review from its watch.');
+    startRecurring();
   });
   // Disk guard: free space every minute; at warning a to-do for the user, at critical no new agents or builds and a note
   // to the directors (server/disk.ts). The actions are the runner's; the web service samples on its own for its banner
@@ -133,6 +161,11 @@ export function startRunner(split: boolean): () => Promise<void> {
     biggest: biggestUsers,
   });
   startDiskGuard();
+  startCompileCacheGuard();
+  // The janitor: idle worktrees, build output and old temporary files, hourly and when space runs low (server/janitor.ts).
+  boot('starting the disk janitor', () => startJanitor());
+  // The reaper: agents' leftover processes, and the memory guard against one command throttling every agent (reaper.ts).
+  boot('starting the reaper', () => startReaper());
   // Progress checks: Active tasks weighed against their time and tokens; a first flag stops the work for a re-plan, a second pauses it.
   boot('starting progress checks', () => startProgressChecks());
   // The watchdog: an Active task idle with nothing pending wakes its driver, then the director, then is marked Stalled (watchdog.ts).
@@ -156,16 +189,22 @@ export function startRunner(split: boolean): () => Promise<void> {
     link?.stopDrain();
     recordPlannedRestart();
     stopHealthChecks();
+    stopJobPolling();
     await stopReportPolling();
     stopSpecTimer();
     stopSessionTimer();
     stopNotifications();
     stopSearchIndex();
+    stopEmbedIndex();
     stopHistoryReduce();
     stopWatches();
+    stopRecurring();
     stopFindingStats();
     stopActivity();
     stopDiskGuard();
+    stopJanitor();
+    stopReaper();
+    stopMemoryGroups();
     stopProgressChecks();
     stopWatchdog();
     stopDispatch();

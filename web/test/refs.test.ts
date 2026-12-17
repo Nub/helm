@@ -54,7 +54,7 @@ const render: [string, string, (html: string) => void][] = [
     assert.match(h, /<i data-icon="previews"><\/i>/); // a preview leads with its kind's image icon, as every kind has one mark
   }],
   ['label with markup is escaped once', `[[${T}|a & b]]`, (h) => assert.match(h, /<span class="ref-t">a &amp; b<\/span>/)],
-  ['page link uses the current project', '[[page:spec]] [[page:helm]]', (h) => { assert.match(h, /href="#\/p\/prj_1\/spec"/); assert.match(h, /href="#\/helm"/); }],
+  ['page link uses the current project', '[[page:spec]] [[page:helm]]', (h) => { assert.match(h, /href="#\/p\/prj_1\/spec"/); assert.match(h, /href="#\/system\/update"/); }],
   ['folded pages land on their new place', '[[page:previews]] [[page:history]] [[page:knowledge]] [[page:hosts]]', (h) => { assert.match(h, /href="#\/p\/prj_1\/gallery"/); assert.match(h, /href="#\/p\/prj_1\/overview\/journal"/); assert.match(h, /href="#\/p\/prj_1\/setup\/knowledge"/); assert.match(h, /href="#\/system\/hosts"/); }],
   ['releases land on Ship', '[[page:releases]] [[page:ship]]', (h) => { assert.equal((h.match(/href="#\/p\/prj_1\/ship"/g) ?? []).length, 2); assert.doesNotMatch(h, /\/releases"/); }],
   ['emphasis around a reference', `**[[${T}]]** and _${T}_`, (h) => assert.equal(chips(h), 2)],

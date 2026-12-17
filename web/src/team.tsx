@@ -1,11 +1,12 @@
-import { useState } from 'react';
-import { api } from './api';
-import type { Agent, ProjectState } from './api';
+import { useEffect, useState } from 'react';
+import { api, useLive, usePages, withEarlier } from './api';
+import type { Agent, Preview, ProjectState } from './api';
 import { PreviewTile } from './preview';
 import { Checklist } from './project';
 import { ScheduledResume } from './needs';
 import { Fold } from './fold';
-import { agentLists, filterPast, pastTasks } from './agentlists';
+import { agentLists, pastTasks } from './agentlists';
+import { LoadMore } from './pager';
 import { Clamp, EdgeProgress, Empty, Icon, Status, go, href, modelLabel, runLabel, useAction , PlainRefs, openPreview } from './ui';
 
 const FINISHED = ['done', 'closed'];
@@ -61,31 +62,50 @@ export function Team({ s, page = false }: { s: ProjectState; page?: boolean }) {
 }
 
 /** Agents that have ended, collapsed by default, with a search and a filter by task. */
+/**
+ * Past agents, newest first. The project state holds the newest ones; earlier ones, a search and the task filter are
+ * answered by the server (server/pages.ts pastAgents), a page at a time.
+ */
 function PastAgents({ s, past, open, setOpen }: { s: ProjectState; past: Agent[]; open: string | null; setOpen: (id: string | null) => void }) {
   const [q, setQ] = useState('');
   const [task, setTask] = useState('');
-  const shown = filterPast(past, q, task);
+  // Typing settles for a moment before the server is asked.
+  const [query, setQuery] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(q.trim()), 250);
+    return () => clearTimeout(t);
+  }, [q]);
+  const base = `/api/projects/${s.project.id}/agents/past`;
+  const filtered = !!(query || task);
+  const params = new URLSearchParams({ ...(query ? { q: query } : {}), ...(task ? { task } : {}) }).toString();
+  // The task filter's options and the total, over every past agent.
+  const summary = useLive<{ total: number; tasks?: { id: string; count: number }[] }>(`${base}?limit=1`, (m) => m.type === 'project' && m.projectId === s.project.id).data;
+  const found = useLive<{ agents: Agent[]; cursor: string | null; total: number }>(filtered ? `${base}?${params}` : null, () => false).data;
+  const first = filtered ? (found?.agents ?? []) : past;
+  const pages = usePages<Agent>(filtered ? `${base}?${params}` : base, 'agents', filtered ? found?.cursor : s.cursors?.agents_past);
+  const shown = withEarlier(first, pages.items);
+  const total = filtered ? (found?.total ?? shown.length) : (s.counts?.agents_past ?? summary?.total ?? past.length);
   const title = (id: string) => s.tasks.find((t) => t.id === id)?.title ?? id;
   return (
-    <Fold kind="past-agents" title="Past agents" note={String(past.length)} openByDefault={false} className="past-agents" label="Past agents">
+    <Fold kind="past-agents" title="Past agents" note={String(total)} openByDefault={false} className="past-agents" label="Past agents">
       <div className="past-agents-tools">
         <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search past agents" aria-label="Search past agents" />
         <select value={task} onChange={(e) => setTask(e.target.value)} aria-label="Filter by task">
           <option value="">All tasks</option>
-          {pastTasks(past).map((t) => (
+          {(summary?.tasks ?? pastTasks(past)).map((t) => (
             <option key={t.id} value={t.id}>
               {title(t.id)} ({t.count})
             </option>
           ))}
         </select>
       </div>
-      {shown.length === 0 && <p className="muted small">No past agents match.</p>}
+      {shown.length === 0 && (!filtered || found) && <p className="muted small">No past agents match.</p>}
       <div className="team-tree">
-        {shown.slice(0, 100).map((a) => (
+        {shown.map((a) => (
           <AgentRow key={a.id} a={a} s={s} depth={0} open={open === a.id} onToggle={() => setOpen(open === a.id ? null : a.id)} />
         ))}
       </div>
-      {shown.length > 100 && <p className="muted small">{shown.length - 100} more: search or pick a task to narrow them.</p>}
+      <LoadMore more={pages.more} busy={pages.busy} error={pages.error} left={total - shown.length} />
     </Fold>
   );
 }
@@ -180,9 +200,14 @@ export function QuickDone({ helpers, pid, depth = 0 }: { helpers: Agent[]; pid: 
 }
 
 /** An agent's detailed work, shown when its row is expanded. */
-function AgentWork({ a, s, isRoot }: { a: Agent; s: ProjectState; isRoot: boolean }) {
+function AgentWork({ a: row, s, isRoot }: { a: Agent; s: ProjectState; isRoot: boolean }) {
   const pid = s.project.id;
-  const previews = s.previews.filter((p) => p.agent_id === a.id).slice(0, 4);
+  // A past agent's brief and result come cut short in lists: opened, it loads whole.
+  const whole = useLive<{ agent: Agent }>(row.cut ? `/api/agents/${row.id}` : null, () => false).data?.agent;
+  const a = whole ? { ...row, task: whole.task, last_result: whole.last_result } : row;
+  // Its own previews, which may be older than the project's newest the state holds.
+  const own = useLive<{ previews: Preview[] }>(`/api/projects/${pid}/previews?agent=${row.id}&limit=4`, (m) => m.type === 'project' && m.projectId === pid).data?.previews;
+  const previews = own ?? s.previews.filter((p) => p.agent_id === a.id).slice(0, 4);
   const children = s.agents.filter((c) => c.parent_id === a.id);
   const { busy, error, run } = useAction();
   const post = (action: string) => run(() => api(`/api/agents/${a.id}/${action}`, { method: 'POST', body: {} }));

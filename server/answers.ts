@@ -2,7 +2,8 @@ import { get, now, run, tx } from './db.ts';
 import { onTestBuildAnswer } from './testbuilds.ts';
 import { getAgent, getProject, touchProject } from './store.ts';
 import { bindAttachments, pendingAttachments } from './attachments.ts';
-import { ACTION_CHOICES, needsAnswered } from './requests.ts';
+import { ACTION_CHOICES } from './requests.ts';
+import { moveRequest } from './reqstate.ts';
 import { settle } from './triage.ts';
 import { noteRequestAnswered } from './pins.ts';
 import { rootAgent, sendToAgent } from './agents.ts';
@@ -17,7 +18,6 @@ import type { RequestAction } from './reqactions.ts';
 import { onReleaseAnswer } from './releases.ts';
 import { deferRequest, defers } from './reminders.ts';
 import { openCards } from './speccards.ts';
-import { onWorkAnswer } from './crossproject.ts';
 
 // The user's answers to requests (server/api.ts). Database work plus a message to the agent, so it runs in the web
 // service as well as in one process; a permission answer wakes the waiting agent through server/agents.ts.
@@ -52,7 +52,7 @@ export async function answerInbox(id: string, input: { choice?: string; text?: s
   // option it rides on. Done as the user, through the dashboard's own code; a failure leaves the request open.
   const act: RequestAction | undefined = item.kind === 'question' || item.kind === 'action' ? JSON.parse(item.payload || '{}').act : undefined;
   if (act && !input.dismiss && (input.perform || (act.option && input.choice === act.option))) {
-    const res = await performAction(act);
+    const res = await performAction(act, id);
     if ('error' in res) return res.error;
     input = { ...input, choice: item.kind === 'action' ? 'Done' : act.option ?? actionLabel(act), text: [res.done, input.text].filter(Boolean).join('. ') };
   }
@@ -71,7 +71,7 @@ export async function answerInbox(id: string, input: { choice?: string; text?: s
 
   // A team change proposed before teams were retired (Helm starts a fresh builder per task): nothing to apply.
   if (item.kind === 'structure') {
-    run("UPDATE inbox SET status = 'dismissed', answer = ?, answered_at = ? WHERE id = ?", 'Team changes were retired: nothing was applied', now(), id);
+    moveRequest(id, 'dismissed', { answer: 'Team changes were retired: nothing was applied' }, { from: ['open'] });
     touchProject(item.project_id);
     return null;
   }
@@ -85,11 +85,13 @@ export async function answerInbox(id: string, input: { choice?: string; text?: s
     const left = openCards(item);
     if (left) return `Apply or decline ${left === 1 ? 'the Spec edit card' : `the ${left} Spec edit cards`} on this to-do: deciding ${left === 1 ? 'it' : 'the last one'} marks it done.`;
   }
-  tx(() => {
-    run('UPDATE inbox SET status = ?, answer = ?, answered_at = ? WHERE id = ?', input.dismiss ? 'dismissed' : 'answered', answer || 'Dismissed', now(), id);
+  // First answer wins: answered a moment ago elsewhere (another device, the agent recording a chat answer), this one is refused.
+  const moved = tx(() => {
+    if (!moveRequest(id, input.dismiss ? 'dismissed' : 'answered', { answer: answer || 'Dismissed' }, { from: ['open'] })) return false;
     bindAttachments(files, 'inbox', id);
-    needsAnswered(id);
+    return true;
   });
+  if (!moved) return 'Already answered.';
   // A question linked to a pinned proposal: its answer is recorded there as the choice (pins.ts).
   if (!input.dismiss) noteRequestAnswered(id);
   // A test request (testbuilds.ts): its build has its feedback, answered or dismissed; the cleanup counts from here.
@@ -104,8 +106,6 @@ export async function answerInbox(id: string, input: { choice?: string; text?: s
   if (!input.dismiss && item.kind === 'question') onToolboxAnswer(item, input.choice, input.text);
   // A publish confirmation (releases.ts): Publish brings the director the project's publish instructions.
   const release = !input.dismiss && item.kind === 'question' ? onReleaseAnswer(item, input.choice) : '';
-  // A work request to another project (crossproject.ts): Allow delivers it to that project's director, else nothing goes.
-  const work = !input.dismiss && item.kind === 'question' ? await onWorkAnswer(item, input.choice) : '';
   // "Not now": Helm asks again later (reminders.ts); the third time it stops and tells the director.
   const deferred = !input.dismiss && defers(item, input.choice) ? await deferRequest(item) : null;
   if (item.task_id) run('UPDATE tasks SET updated_at = ? WHERE id = ?', now(), item.task_id);
@@ -118,6 +118,6 @@ export async function answerInbox(id: string, input: { choice?: string; text?: s
   // An answer to a question about a task carries the task, so the reply to it goes to that task's thread.
   const about = (item.task_id ? ` task="${item.task_id}"` : '') + (item.kind === 'action' ? ' kind="to-do"' : '');
   const later = deferred ? (deferred.status === 'pending' ? '\n(Helm will ask the user again later, as a new request. To stop that, withdraw_request this one.)' : '\n(Deferred a third time: Helm stops reminding them.)') : '';
-  await sendToAgent(target.id, `<user-answer request="${item.title}"${about}>\n${answer}${release}${work}${later}\n</user-answer>`, { kind: 'user', name: 'You' }, files, false);
+  await sendToAgent(target.id, `<user-answer request="${item.title}"${about}>\n${answer}${release}${later}\n</user-answer>`, { kind: 'user', name: 'You' }, files, false);
   return null;
 }

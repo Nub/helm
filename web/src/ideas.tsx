@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as RPointerEvent, ReactNode } from 'react';
 import { api, useLive } from './api';
-import type { IdeaCard, IdeaFrame, IdeasBoard, ProjectState } from './api';
+import type { IdeaCard, IdeaFrame, IdeasBoard, MapBox, MapSince, ProjectMap, ProjectState } from './api';
 import { Icon, Markdown, Sheet, go, href, useAction } from './ui';
+import { Arrows, EntryCard, RegionBox, SINCE_LABEL, TileCard } from './map';
 import { openViewer } from './viewer';
 import { toJpegIfHeic } from './attachments';
 import { pinchStart, pinchView, zoomAround } from './zoom';
@@ -14,6 +15,9 @@ import type { PinchStart, View } from './zoom';
  * title moves at once with a mouse; on touch, a long press picks it up (a quick drag pans the board instead), so the
  * board scrolls naturally under a finger. Discuss on a frame starts a discussion with its cards. Each device keeps its
  * own view (localStorage).
+ *
+ * The same canvas draws the Project map (map.tsx, server/map.ts) as Home's Map view (MapCanvas): Spec
+ * regions, entries and live task tiles with the user's arrows, and no notes. The two never show on one canvas.
  */
 
 const MIN_K = 0.15;
@@ -21,7 +25,9 @@ const MAX_K = 3;
 const HOLD_MS = 300;
 const SLOP = 8;
 
-type Target = { kind: 'card' | 'frame'; id: string };
+/** A tile or an entry is on the Project map (map.tsx); dragging one pins it. An arrow is only ever selected. */
+type Target = { kind: 'card' | 'frame' | 'tile' | 'entry' | 'arrow'; id: string };
+type Mode = 'map' | 'ideas';
 type Gesture =
   | { kind: 'pan'; id: number; sx: number; sy: number; px: number; py: number; moved: boolean }
   | ({ kind: 'pinch'; a: number; b: number } & PinchStart)
@@ -36,23 +42,51 @@ type Editing =
   | { kind: 'link'; card?: IdeaCard }
   | { kind: 'frame'; frame?: IdeaFrame };
 
-const viewKey = (pid: string) => `helm.ideas.view.${pid}`;
-const readView = (pid: string): View | null => {
+// Each canvas keeps its own view (the Ideas key is new: views saved while the map shared the board point at the map).
+const viewKey = (pid: string, mode: Mode) => (mode === 'map' ? `helm.map.view.${pid}` : `helm.ideas.board.view.${pid}`);
+const readView = (pid: string, mode: Mode): View | null => {
   try {
-    const v = JSON.parse(localStorage.getItem(viewKey(pid)) ?? 'null');
+    const v = JSON.parse(localStorage.getItem(viewKey(pid, mode)) ?? 'null');
     return v && [v.k, v.px, v.py].every(Number.isFinite) ? v : null;
   } catch {
     return null;
   }
 };
 const inside = (x: number, y: number, f: { x: number; y: number; w: number; h: number }) => x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.y + f.h;
+const NO_BOARD: IdeasBoard = { cards: [], frames: [] };
+
+/** Where a gesture leaves the map's entries and tiles: an entry takes its unpinned tiles with it. */
+function placedMap(m: ProjectMap, d: NonNullable<Drag>): ProjectMap {
+  if (d.target.kind !== 'tile' && d.target.kind !== 'entry') return m;
+  const id = d.target.id;
+  const entry = d.target.kind === 'entry';
+  return {
+    ...m,
+    entries: entry ? m.entries.map((e) => (e.id === id ? { ...e, x: e.x + d.dx, y: e.y + d.dy } : e)) : m.entries,
+    tiles: m.tiles.map((t) => (t.id === id || (entry && t.entry === id && !t.pinned) ? { ...t, x: t.x + d.dx, y: t.y + d.dy } : t)),
+  };
+}
 
 export function IdeasPage({ s }: { s: ProjectState }) {
+  return <Canvas s={s} mode="ideas" />;
+}
+
+/** Home's Map view. */
+export function MapCanvas({ s }: { s: ProjectState }) {
+  return <Canvas s={s} mode="map" />;
+}
+
+function Canvas({ s, mode }: { s: ProjectState; mode: Mode }) {
   const pid = s.project.id;
-  const path = `/api/projects/${pid}/ideas`;
-  const { data, error, reload } = useLive<IdeasBoard>(path, (m) => m.type === 'project' && m.projectId === pid);
-  const [board, setBoard] = useState<IdeasBoard | null>(null);
-  const [view, setViewState] = useState<View | null>(() => readView(pid));
+  const onMap = mode === 'map';
+  const live = (m: { type: string; projectId?: string }) => m.type === 'project' && m.projectId === pid;
+  const { data, error, reload } = useLive<IdeasBoard>(onMap ? null : `/api/projects/${pid}/ideas`, live);
+  const [board, setBoard] = useState<IdeasBoard | null>(onMap ? NO_BOARD : null);
+  const mapLive = useLive<ProjectMap>(onMap ? `/api/projects/${pid}/map` : null, live);
+  const [mapData, setMapData] = useState<ProjectMap | null>(null);
+  /** Drawing an arrow: the item it starts from once tapped. */
+  const [linking, setLinking] = useState<{ from: string | null } | null>(null);
+  const [view, setViewState] = useState<View | null>(() => readView(pid, mode));
   const viewRef = useRef<View | null>(view);
   /** The user has panned or zoomed (or this device kept a view): the board is no longer refitted as the stage settles. */
   const userMoved = useRef(!!view);
@@ -84,13 +118,16 @@ export function IdeasPage({ s }: { s: ProjectState }) {
   useEffect(() => {
     if (data && !gesture.current && !dragRef.current) setBoard(data);
   }, [data]);
+  useEffect(() => {
+    if (mapLive.data && !gesture.current && !dragRef.current) setMapData(mapLive.data);
+  }, [mapLive.data]);
 
   // Remember this device's view of the board, once the user has set it.
   useEffect(() => {
     if (!view || !userMoved.current) return;
-    const t = setTimeout(() => localStorage.setItem(viewKey(pid), JSON.stringify(view)), 300);
+    const t = setTimeout(() => localStorage.setItem(viewKey(pid, mode), JSON.stringify(view)), 300);
     return () => clearTimeout(t);
-  }, [view, pid]);
+  }, [view, pid, mode]);
 
   // The stage fills the screen down to the chat bar (and the phone's bottom bar).
   useLayoutEffect(() => {
@@ -119,9 +156,9 @@ export function IdeasPage({ s }: { s: ProjectState }) {
 
   // First visit on this device: fit everything in view, again as the stage settles, until the user moves it.
   useEffect(() => {
-    if (userMoved.current || !stage || !board) return;
-    setView(fitTo(board, stage), false);
-  }, [stage, board]);
+    if (userMoved.current || !stage || !board || (onMap && !mapData)) return;
+    setView(onMap ? startView(boxesOf(board, mapData), stage) : fitTo(boxesOf(board, null), stage), false);
+  }, [stage, board, mapData, onMap]);
 
   const zoomAt = (factor: number, sx: number, sy: number) => {
     const v = viewRef.current;
@@ -151,7 +188,7 @@ export function IdeasPage({ s }: { s: ProjectState }) {
   // ----- saving -----
   const save = async (fn: () => Promise<unknown>) => {
     await act.run(fn);
-    await reload();
+    await Promise.all([reload(), mapLive.reload()]);
   };
   const findCard = (id: string) => board?.cards.find((c) => c.id === id);
   const findFrame = (id: string) => board?.frames.find((f) => f.id === id);
@@ -168,6 +205,16 @@ export function IdeasPage({ s }: { s: ProjectState }) {
     const d = dragRef.current;
     setLifted(null);
     if (!d || !board) return setDrag(null);
+    if (d.target.kind === 'tile' || d.target.kind === 'entry') {
+      if (!mapData) return setDrag(null);
+      const m = placedMap(mapData, d);
+      setMapData(m);
+      setDrag(null);
+      if (!d.dx && !d.dy) return;
+      const r = (d.target.kind === 'tile' ? m.tiles : m.entries).find((x) => x.id === d.target.id)!;
+      void save(() => api(`/api/projects/${pid}/map/pins/${d.target.id}`, { method: 'PUT', body: { x: Math.round(r.x), y: Math.round(r.y) } }));
+      return;
+    }
     const next = placed(board, d);
     setBoard(next);
     setDrag(null);
@@ -193,6 +240,18 @@ export function IdeasPage({ s }: { s: ProjectState }) {
     setDrag({ target: g.target, dx: 0, dy: 0, dw: 0, dh: 0 });
   };
   const tap = (t: Target) => {
+    if (linking) {
+      if (t.kind === 'arrow') return;
+      if (!linking.from) return setLinking({ from: t.id });
+      if (linking.from === t.id) return;
+      const from = linking.from;
+      setLinking(null);
+      void save(() => api(`/api/projects/${pid}/map/arrows`, { body: { from, to: t.id } }));
+      return;
+    }
+    if (t.kind === 'tile') return go('p', pid, 'tasks', t.id);
+    if (t.kind === 'entry') return go('p', pid, 'spec', t.id);
+    if (t.kind === 'arrow') return setSel(t);
     const now = Date.now();
     const again = lastTap.current && lastTap.current.id === t.id && now - lastTap.current.at < 350;
     lastTap.current = { id: t.id, at: now };
@@ -224,7 +283,7 @@ export function IdeasPage({ s }: { s: ProjectState }) {
       gesture.current = { kind: 'pinch', a: a[0], b: b[0], ...pinchStart(viewRef.current, a[1], b[1]) };
       return;
     }
-    const el = (e.target as Element).closest('[data-resize], [data-card], [data-frame]') as HTMLElement | null;
+    const el = (e.target as Element).closest('[data-resize], [data-card], [data-frame], [data-tile], [data-entry], [data-arrow]') as HTMLElement | null;
     if (el?.dataset.resize) {
       const [kind, id] = el.dataset.resize.split(':') as ['card' | 'frame', string];
       const r = kind === 'card' ? findCard(id) : findFrame(id);
@@ -234,9 +293,19 @@ export function IdeasPage({ s }: { s: ProjectState }) {
       return;
     }
     if (el) {
-      const target: Target = el.dataset.card ? { kind: 'card', id: el.dataset.card } : { kind: 'frame', id: el.dataset.frame! };
-      const touch = e.pointerType === 'touch';
-      const timer = touch ? window.setTimeout(() => gesture.current?.kind === 'press' && pickUp(gesture.current), HOLD_MS) : 0;
+      const ds = el.dataset;
+      const target: Target = ds.card
+        ? { kind: 'card', id: ds.card }
+        : ds.tile
+          ? { kind: 'tile', id: ds.tile }
+          : ds.entry
+            ? { kind: 'entry', id: ds.entry }
+            : ds.arrow
+              ? { kind: 'arrow', id: ds.arrow }
+              : { kind: 'frame', id: ds.frame! };
+      // Touch: a long press picks it up; an arrow, or anything while drawing an arrow, is only tapped.
+      const touch = e.pointerType === 'touch' || target.kind === 'arrow' || !!linking;
+      const timer = e.pointerType === 'touch' && target.kind !== 'arrow' && !linking ? window.setTimeout(() => gesture.current?.kind === 'press' && pickUp(gesture.current), HOLD_MS) : 0;
       gesture.current = { kind: 'press', id: e.pointerId, target, sx: p.x, sy: p.y, timer, touch };
       return;
     }
@@ -310,6 +379,7 @@ export function IdeasPage({ s }: { s: ProjectState }) {
       }
     }
     if (data && !dragRef.current) setBoard(data);
+    if (mapLive.data && !dragRef.current) setMapData(mapLive.data);
   };
 
   // ----- adding -----
@@ -364,7 +434,7 @@ export function IdeasPage({ s }: { s: ProjectState }) {
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const t = e.target as Element | null;
-      if (editing || t?.closest?.('input, textarea, [contenteditable]')) return;
+      if (onMap || editing || t?.closest?.('input, textarea, [contenteditable]')) return;
       const files = [...(e.clipboardData?.files ?? [])];
       if (files.length) {
         e.preventDefault();
@@ -388,6 +458,10 @@ export function IdeasPage({ s }: { s: ProjectState }) {
 
   // ----- actions on the selection -----
   const remove = (t: Target) => {
+    if (t.kind === 'arrow') {
+      setSel(null);
+      return void save(() => api(`/api/map/arrows/${t.id}`, { method: 'DELETE' }));
+    }
     if (!confirm(t.kind === 'frame' ? 'Delete this frame? Its cards stay on the board.' : 'Delete this card?')) return;
     setSel(null);
     void save(() => api(`/api/ideas/${t.kind === 'card' ? 'cards' : 'frames'}/${t.id}`, { method: 'DELETE' }));
@@ -411,10 +485,31 @@ export function IdeasPage({ s }: { s: ProjectState }) {
     return shown.frames.filter((f) => inside(cx, cy, f)).sort((a, b) => a.w * a.h - b.w * b.h)[0]?.id ?? null;
   }, [shown, drag]);
 
+  const shownMap = useMemo(() => (onMap && mapData ? (drag ? placedMap(mapData, drag) : mapData) : null), [mapData, drag, onMap]);
+  /** Every item's box by id, for arrows: the map's only while it is shown. */
+  const boxes = useMemo(() => {
+    const m = new Map<string, MapBox>();
+    for (const x of [...(shown?.frames ?? []), ...(shown?.cards ?? []), ...(shownMap?.entries ?? []), ...(shownMap?.tiles ?? [])]) m.set(x.id, x);
+    return m;
+  }, [shown, shownMap]);
+  /** Each entry's rail down to its last tile that is not pinned elsewhere. */
+  const rails = useMemo(() => {
+    if (!shownMap) return [];
+    const last = new Map<string, MapBox>();
+    for (const t of shownMap.tiles) if (!t.pinned) last.set(t.entry, t);
+    return shownMap.entries.flatMap((e) => {
+      const t = last.get(e.id);
+      return t ? [{ x: e.x + 8, y1: e.y + e.h, y2: t.y + t.h / 2 }] : [];
+    });
+  }, [shownMap]);
+
   const selCard = sel?.kind === 'card' ? shown?.cards.find((c) => c.id === sel.id) : undefined;
   const selFrame = sel?.kind === 'frame' ? shown?.frames.find((f) => f.id === sel.id) : undefined;
+  const selArrow = sel?.kind === 'arrow' ? mapData?.arrows.find((a) => a.id === sel.id) : undefined;
+  const pinned = !!mapData && [...mapData.entries, ...mapData.tiles].some((x) => x.pinned);
   const v = view;
-  const empty = shown && !shown.cards.length && !shown.frames.length;
+  const empty = shown && !shown.cards.length && !shown.frames.length && (!onMap || (shownMap && !shownMap.regions.length));
+  const setSince = (since: MapSince) => void save(() => api(`/api/projects/${pid}/map/prefs`, { method: 'PUT', body: { since } }));
 
   return (
     <div className="ideas-page">
@@ -429,7 +524,7 @@ export function IdeasPage({ s }: { s: ProjectState }) {
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           const files = [...e.dataTransfer.files];
-          if (!files.length) return;
+          if (onMap || !files.length) return;
           e.preventDefault();
           const p = local(e);
           void uploadImages(files, toWorld(p.x, p.y));
@@ -437,6 +532,19 @@ export function IdeasPage({ s }: { s: ProjectState }) {
       >
         {v && shown && (
           <div className="ideas-world" style={{ transform: `translate(${v.px}px, ${v.py}px) scale(${v.k})` }}>
+            {shownMap && (
+              <>
+                {shownMap.regions.map((r) => (
+                  <RegionBox key={r.id} r={r} />
+                ))}
+                {shownMap.entries.map((e) => (
+                  <EntryCard key={e.id} e={e} sel={sel?.id === e.id || linking?.from === e.id} lifted={lifted === e.id} />
+                ))}
+                {shownMap.tiles.map((t) => (
+                  <TileCard key={t.id} t={t} sel={sel?.id === t.id || linking?.from === t.id} lifted={lifted === t.id} />
+                ))}
+              </>
+            )}
             {shown.frames.map((f) => (
               <div key={f.id} className={`idea-frame${sel?.id === f.id ? ' sel' : ''}${dropFrame === f.id ? ' drop' : ''}${lifted === f.id ? ' lifted' : ''}`} style={{ left: f.x, top: f.y, width: f.w, height: f.h }}>
                 <div className="idea-frame-head" data-frame={f.id}>
@@ -461,24 +569,49 @@ export function IdeasPage({ s }: { s: ProjectState }) {
                 {sel?.id === c.id && <div className="idea-resize" data-resize={`card:${c.id}`} />}
               </div>
             ))}
+            {shownMap && <Arrows boxes={boxes} arrows={shownMap.arrows} links={shownMap.links} rails={rails} sel={sel?.kind === 'arrow' ? sel.id : null} />}
           </div>
         )}
-        {!shown && <div className="ideas-empty">{error ?? 'Loading…'}</div>}
-        {empty && <div className="ideas-empty">Add a note, a link or an image. Draw a frame around cards to discuss them.</div>}
+        {(!shown || (onMap && !mapData)) && <div className="ideas-empty">{error ?? 'Loading…'}</div>}
+        {empty && <div className="ideas-empty">{onMap ? 'The Spec and its tasks appear here.' : 'Add a note, a link or an image. Draw a frame around cards to discuss them.'}</div>}
 
         <div className="ideas-bar">
-          <button className="btn small" onClick={() => setEditing({ kind: 'note' })}>
-            <Icon name="plus" size={16} /> Note
-          </button>
-          <button className="btn small" onClick={() => setEditing({ kind: 'link' })}>
-            <Icon name="plus" size={16} /> Link
-          </button>
-          <button className="btn small" onClick={() => fileRef.current?.click()}>
-            <Icon name="plus" size={16} /> Image
-          </button>
-          <button className="btn small" onClick={() => setEditing({ kind: 'frame' })}>
-            <Icon name="plus" size={16} /> Frame
-          </button>
+          {!onMap && (
+            <>
+              <button className="btn small" onClick={() => setEditing({ kind: 'note' })}>
+                <Icon name="plus" size={16} /> Note
+              </button>
+              <button className="btn small" onClick={() => setEditing({ kind: 'link' })}>
+                <Icon name="plus" size={16} /> Link
+              </button>
+              <button className="btn small" onClick={() => fileRef.current?.click()}>
+                <Icon name="plus" size={16} /> Image
+              </button>
+              <button className="btn small" onClick={() => setEditing({ kind: 'frame' })}>
+                <Icon name="plus" size={16} /> Frame
+              </button>
+            </>
+          )}
+          {onMap && (
+            <button
+              className={`btn small${linking ? ' primary' : ''}`}
+              onClick={() => {
+                setSel(null);
+                setLinking(linking ? null : { from: null });
+              }}
+            >
+              Arrow
+            </button>
+          )}
+          {onMap && mapData && (
+            <select className="map-since" aria-label="Done tasks since" value={mapData.since} onChange={(e) => setSince(e.target.value as MapSince)}>
+              {(Object.keys(SINCE_LABEL) as MapSince[]).map((k) => (
+                <option key={k} value={k}>
+                  Done: {SINCE_LABEL[k]}
+                </option>
+              ))}
+            </select>
+          )}
           <input
             ref={fileRef}
             type="file"
@@ -500,15 +633,33 @@ export function IdeasPage({ s }: { s: ProjectState }) {
           <button className="btn small quiet" aria-label="Zoom in" onClick={() => stage && zoomAt(1.25, stage.w / 2, stage.h / 2)}>
             +
           </button>
-          <button className="btn small quiet" aria-label="Fit everything" onClick={() => board && stage && setView(fitTo(board, stage))}>
+          <button className="btn small quiet" aria-label="Fit everything" onClick={() => board && stage && setView(fitTo(boxesOf(board, shownMap), stage))}>
             Fit
           </button>
+          {onMap && pinned && (
+            <button className="btn small quiet" title="Put every entry and task back in its automatic place" onClick={() => save(() => api(`/api/projects/${pid}/map/pins`, { method: 'DELETE' }))}>
+              Auto-arrange
+            </button>
+          )}
         </div>
 
-        {(selCard || selFrame || busyText || act.error) && (
+        {(selCard || selFrame || selArrow || linking || busyText || act.error) && (
           <div className="ideas-actions">
             {busyText && <span className="muted">{busyText}</span>}
             {act.error && !busyText && <span className="error-text">{act.error}</span>}
+            {linking && !busyText && (
+              <>
+                <span className="ideas-hint">{linking.from ? 'Tap where it points' : 'Tap where the arrow starts'}</span>
+                <button className="btn small quiet" onClick={() => setLinking(null)}>
+                  Cancel
+                </button>
+              </>
+            )}
+            {selArrow && !linking && !busyText && (
+              <button className="btn small danger" onClick={() => remove({ kind: 'arrow', id: selArrow.id })}>
+                Delete arrow
+              </button>
+            )}
             {selCard && !busyText && (
               <>
                 {selCard.kind === 'link' && selCard.url && (
@@ -563,9 +714,24 @@ export function IdeasPage({ s }: { s: ProjectState }) {
   );
 }
 
-/** The view that shows the whole board, at most at full size. */
-function fitTo(b: IdeasBoard, st: { w: number; h: number }): View {
-  const items = [...b.cards, ...b.frames];
+/** Everything on the canvas: the board's cards and frames, and the map's regions and tiles when it is shown. */
+const boxesOf = (b: IdeasBoard, m: ProjectMap | null): MapBox[] => [...b.cards, ...b.frames, ...(m ? [...m.regions, ...m.tiles] : [])];
+
+/**
+ * The first view of the map: everything when that is still readable, else its top-left corner, one column wide on a
+ * phone (Fit shows it all).
+ */
+function startView(items: MapBox[], st: { w: number; h: number }): View {
+  const all = fitTo(items, st);
+  if (!items.length || all.k >= 0.55) return all;
+  const k = st.w < 700 ? Math.min(1, (st.w - 32) / 300) : 0.55;
+  const x0 = Math.min(...items.map((i) => i.x));
+  const y0 = Math.min(...items.map((i) => i.y));
+  return { k, px: 16 - x0 * k, py: 56 - y0 * k };
+}
+
+/** The view that shows the whole canvas, at most at full size. */
+function fitTo(items: MapBox[], st: { w: number; h: number }): View {
   if (!items.length) return { k: 1, px: 16, py: 64 };
   const x0 = Math.min(...items.map((i) => i.x));
   const y0 = Math.min(...items.map((i) => i.y));

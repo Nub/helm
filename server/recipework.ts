@@ -42,6 +42,8 @@ export function recipeDiscussion(projectId: string, by: 'user' | 'director' = 'u
   if (d && d.kind === 'discussion' && d.state === 'open') return d;
   const made = createDiscussion(projectId, { title: 'Release recipe', summary: 'What a release builds and how it is published, worked out with the director.', origin: by }, by === 'user' ? { author: 'user', name: 'You' } : HELM);
   run('INSERT INTO recipe_threads (project_id, discussion_id) VALUES (?, ?) ON CONFLICT(project_id) DO UPDATE SET discussion_id = excluded.discussion_id', projectId, made.id);
+  // The recipe's thread lives with the Releases page, not in the Discussions list.
+  run("UPDATE tasks SET system_thread = 'recipe' WHERE id = ?", made.id);
   return made;
 }
 

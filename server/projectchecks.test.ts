@@ -37,6 +37,8 @@ const realRun = pc.runCommand;
 pc.setRunCommand(async (command) => {
   ran.push(command);
   if (gate) await gate;
+  if (command === 'guarded') return { code: 1, output: 'guard: not starting, only 3 GB of free space left\n' };
+  if (command === 'custom-guard') return { code: 3, output: 'volume gauge too low\n' };
   if (command === 'missing-tool') return { code: 127, output: 'bash: line 1: missing-tool: command not found\n' };
   return command === failing ? { code: 1, output: 'Error: 2 tests failed' } : { code: 0, output: 'ok' };
 });
@@ -155,6 +157,33 @@ test('a command that cannot start is reported as "could not start", not as a fai
   assert.doesNotMatch(line, /failed|\[\[task_/);
   assert.equal(pc.couldNotStart({ code: 127, output: '' }), true);
   assert.equal(pc.couldNotStart({ code: 1, output: 'Error: 2 tests failed' }), false);
+});
+
+test('a check that did not start for disk is recorded "not run: low disk", blames no task and is tried again', async () => {
+  const { project } = setup();
+  assert.equal(pc.setChecks(project.id, { quick: [], full: [{ name: 'build', command: 'guarded' }], minutes: null }), null);
+  let told: any = null;
+  await pc.startChecks(project.id, (r) => (told = r));
+  await finished();
+  assert.equal(told.status, 'not_run');
+  const line = pc.runLine(told);
+  assert.match(line, /^Checks not run: low disk on [0-9a-f]{7}/);
+  assert.doesNotMatch(line, /failed|\[\[task_/);
+  assert.equal(told.since_tasks, '[]');
+  // run_checks retries that commit (a stored pass or failure would not be run again).
+  ran.length = 0;
+  const again = await pc.startChecks(project.id, () => {});
+  assert.ok(again.started);
+  await finished();
+  assert.deepEqual(ran, ['guarded']);
+  // A pattern the project declares for its own guard.
+  assert.equal(pc.noDisk('volume gauge too low'), false);
+  assert.equal(pc.setChecks(project.id, { quick: [], full: [{ name: 'build', command: 'custom-guard' }], minutes: null, diskPattern: 'gauge too low' }), null);
+  await pc.startChecks(project.id, (r) => (told = r));
+  await finished();
+  assert.equal(told.status, 'not_run');
+  assert.match(pc.setChecks(project.id, { quick: [], full: [{ name: 'b', command: 'x' }], minutes: null, diskPattern: '(' })!, /valid regular expression/);
+  for (const s of ['No space left on device', 'cargo: not starting: 4 GB free space is under the line', 'write ENOSPC']) assert.equal(pc.noDisk(s), true, s);
 });
 
 test('checks run with the PATH agents get (not a login shell), without Helm\'s variables', async () => {

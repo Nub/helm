@@ -24,6 +24,12 @@ export const sameDay = (a: number, b: number) => dayKey(parts(a)) === dayKey(par
 /** "11:49 am" */
 export const timeOfDay = (ts: number) => hm(parts(ts));
 
+/** "Mon Nov 18": a day heading. */
+export function weekdayDate(ts: number): string {
+  const p = parts(ts);
+  return `${p.weekday} ${p.month} ${p.day}`;
+}
+
 /** "Nov 18" (or "Nov 18, 2025" in another year) */
 export function dateOnly(ts: number, withYear = false): string {
   const p = parts(ts);

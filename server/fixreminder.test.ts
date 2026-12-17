@@ -1,5 +1,5 @@
 import { SCRATCH } from './testenv.ts';
-// Fewer repeated errors: budgets stated up front (brevity.ts), knowledge for a builder's subagents (knowledge.ts) and
+// Fewer repeated errors: no length budgets (brevity.ts is guidance only), knowledge for a builder's subagents (knowledge.ts) and
 // the reminder to record a fix (fixreminder.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +9,6 @@ const { defaultStructure, buildSystemPrompt } = await import('./structure.ts');
 const runtime = await import('./runtime.ts');
 const store = await import('./store.ts');
 const kn = await import('./knowledge.ts');
-const br = await import('./brevity.ts');
 const fx = await import('./fixreminder.ts');
 const { helmTools, toolAccess } = await import('./tools.ts');
 const { createTask } = await import('./tasks.ts');
@@ -26,7 +25,7 @@ function makeProject() {
 }
 const agentRow = (id: string) => db.get('SELECT * FROM agents WHERE id = ?', id)!;
 
-test('budgets are stated in tool descriptions, the prompt and after a send', async () => {
+test('no length budgets: tool descriptions, the prompt and send results carry no numbers; long texts go through', async () => {
   const { project, director, worker } = makeProject();
   const sent: string[] = [];
   const rt = { spawn: async () => 'no', send: async (_to: string, text: string) => void sent.push(text), close: async () => {}, markComplete: () => {} };
@@ -34,31 +33,18 @@ test('budgets are stated in tool descriptions, the prompt and after a send', asy
   const wTools = helmTools(worker.id, rt as any, toolAccess(st, worker.role_id, worker.parent_id));
   const dTools = helmTools(director.id, rt as any, toolAccess(st, director.role_id, director.parent_id));
   const desc = (tools: any[], name: string) => String(tools.find((t) => t.name === name)?.description ?? '');
-  const report = `${br.BUDGETS.report.chars} characters and ${br.BUDGETS.report.lines} lines`;
-  const reply = `${br.BUDGETS.reply.chars} characters and ${br.BUDGETS.reply.lines} lines`;
-  for (const n of ['request_review', 'ask_manager', 'ask_user']) assert.ok(desc(wTools, n).includes(report), n);
-  assert.ok(desc(dTools, 'task_post').includes(reply));
+  for (const n of ['ask_manager', 'ask_user']) assert.doesNotMatch(desc(wTools, n), /Budget:|characters and \d+ lines/, n);
+  assert.doesNotMatch(desc(dTools, 'task_post'), /Budget:/);
   const prompt = buildSystemPrompt(project, defaultStructure(), defaultStructure().roles.find((r) => r.id === worker.role_id)!, agentRow(worker.id), agentRow(director.id));
-  assert.ok(prompt.includes(br.COUNT_RULE));
-  const res: any = await wTools.find((t: any) => t.name === 'ask_manager').handler({ question: 'Which of the two?' }, {});
-  assert.ok(!res.isError);
-  assert.match(res.content[0].text, /Next one: under 600 characters and 8 lines\./);
+  assert.match(prompt, /# Keep it short[\s\S]*Lead with the outcome/);
+  assert.doesNotMatch(prompt, /\d+ characters and \d+ lines|\[detail requested\]|detail_requested/);
+  const long = 'A long point about the work, with its evidence.\n'.repeat(40);
+  const res: any = await wTools.find((t: any) => t.name === 'ask_manager').handler({ question: long }, {});
+  assert.ok(!res.isError, res.content[0].text);
+  assert.doesNotMatch(res.content[0].text, /Next one/);
   const t = createTask(project.id, { title: 'Thread', description: '', state: 'active', origin: 'user' }, { author: 'user', name: 'You' } as any);
-  const post: any = await dTools.find((x: any) => x.name === 'task_post').handler({ task: t.id, message: 'Short.' }, {});
-  assert.match(post.content[0].text, /Next one: under 500 characters/);
-});
-
-test('over-budget refusals are counted per day', async () => {
-  const { worker } = makeProject();
-  const before = br.refusalsByDay(worker.project_id);
-  assert.equal(before.length, 0);
-  store.addEvent(worker, 'tool_result', { id: 'x', error: true, text: 'Not sent: your question is 900 characters and 3 lines; the budget is 600 characters and 8 lines. Cut it.' });
-  store.addEvent(worker, 'tool_result', { id: 'y', error: true, text: 'Some other error' });
-  store.addEvent(worker, 'inbound', { from: { kind: 'system', name: 'Helm' }, text: `${br.NOTE_TAG}Your report was not delivered</helm-note>` });
-  const days = br.refusalsByDay(worker.project_id);
-  assert.equal(days.length, 1);
-  assert.equal(days[0].n, 2);
-  assert.match(days[0].day, /^\d{4}-\d\d-\d\d$/);
+  const post: any = await dTools.find((x: any) => x.name === 'task_post').handler({ task: t.id, message: long }, {});
+  assert.ok(!post.isError, post.content[0].text);
 });
 
 test("a builder's subagent prompts carry the relevant knowledge notes, within the budget", () => {

@@ -267,10 +267,10 @@ test('complete_task asks a worker once to record what it learned', async () => {
   const first = await cb('complete_task', { summary: 'done' });
   assert.equal(first.text, kn.NUDGE_TEXT);
   assert.ok(done(await cb('complete_task', { summary: 'done' })));
-  // nothing_to_record completes straight away; so does having recorded a note.
+  // nothing_learned completes straight away; so does having recorded a note.
   const c = runtime.createAgent(project, director, JSON.parse(project.structure).roles.find((r: any) => r.id === a.role_id), 'Engineer C', 'x');
   calls(c, 10);
-  assert.ok(done(await toolsFor(c)('complete_task', { summary: 'done', nothing_to_record: true })));
+  assert.ok(done(await toolsFor(c)('complete_task', { summary: 'done', nothing_learned: true })));
   const d = runtime.createAgent(project, director, JSON.parse(project.structure).roles.find((r: any) => r.id === a.role_id), 'Engineer D', 'x');
   calls(d, 10);
   const cd = toolsFor(d);
@@ -329,4 +329,64 @@ test('the page records when the user last looked; notes say whether an agent wro
   assert.ok(!web.added_by_agent);
   db.advanceClock(1000);
   assert.equal(kn.markViewed(project.id), looked);
+});
+
+test('a builder brief carries this machine\'s note and the Environment notes ahead of task-ranked notes', async () => {
+  const { project, a } = makeProject();
+  const { createTask } = await import('./tasks.ts');
+  const { workerBrief } = await import('./freshworker.ts');
+  const hosts = await import('./hosts.ts');
+  const local = hosts.localHost();
+  // An agent records a machine fact: one line of the host's note; the same title replaces it.
+  const ta = toolsFor(a);
+  const add = await ta('note_knowledge', { topic: 'Environment', title: 'Missing tools', text: 'No `python3`.', host: 'local' });
+  assert.ok(!add.error, add.text);
+  const again = await ta('note_knowledge', { topic: 'Environment', title: 'missing tools', text: 'No `python3` or `sqlite3`: use node\n(`node:sqlite`).', host: local.name });
+  assert.match(again.text, /^Updated/);
+  assert.equal(hosts.getHost(local.id)!.notes, '- **missing tools**: No `python3` or `sqlite3`: use node (`node:sqlite`).');
+  assert.match((await ta('note_knowledge', { topic: 'x', title: 't', text: 'x', host: 'nowhere' })).text, /No host "nowhere"/);
+  assert.match((await ta('note_knowledge', { topic: 'x', title: 'Big', text: 'y'.repeat(480), host: 'local' })).text, /^Added/);
+  assert.match((await ta('note_knowledge', { topic: 'x', title: 'Bigger', text: 'z'.repeat(480), host: 'local' })).text, /^Added/);
+  const over = await ta('note_knowledge', { topic: 'x', title: 'Too much', text: 'w'.repeat(480), host: 'local' });
+  assert.ok(over.error);
+  assert.match(over.text, /over 1500.*"missing tools", "Big", "Bigger"/);
+  hosts.updateHost(local, { notes: 'Has an RTX 3080 (10 GB).\n- **Missing tools**: No `python3` or `sqlite3`: use node.' });
+  // Project notes: one ranked for the task, one Environment note that is not.
+  const w = (n: any) => kn.writeNote(project.id, USER, n, { agent: false, confirm: false });
+  w(note('Tests & checks', 'Run the parser tests', '`make parser-test` runs the parser suite.'));
+  w(note('Environment', 'Shell', 'Login shell is fish; scripts are bash.'));
+  const t = createTask(project.id, { title: 'Fix the parser tests', description: 'The parser tests fail.', state: 'active', origin: 'user' } as any, { author: 'user', name: 'You' });
+  const brief = workerBrief(t);
+  const at = (s: string) => brief.indexOf(s);
+  assert.ok(at(`## This machine (${local.name})`) > 0, brief);
+  assert.ok(at('No `python3` or `sqlite3`') > at('## This machine'));
+  assert.ok(at('**Shell**') > at('No `python3`'), 'Environment notes after the machine note');
+  assert.ok(at('**Run the parser tests**') > at('**Shell**'), 'task-ranked notes after');
+  // With project knowledge off, the machine note is still there.
+  setSetting(project.id, 'knowledge', false);
+  assert.match(workerBrief(t), /## This machine/);
+  assert.doesNotMatch(workerBrief(t), /\*\*Shell\*\*/);
+  setSetting(project.id, 'knowledge', true);
+  hosts.updateHost(local, { notes: '' });
+});
+
+test('complete_task cuts an over-long summary at a sentence end instead of refusing it', async () => {
+  const { a } = makeProject();
+  const { COMPLETE_SUMMARY_MAX } = await import('./tools.ts');
+  const long = `Added the machine note to briefs. ${'Every sentence here is about the change. '.repeat(20)}`;
+  assert.ok(long.length > COMPLETE_SUMMARY_MAX);
+  const r = await toolsFor(a)('complete_task', { summary: long, nothing_learned: true });
+  assert.ok(!r.error, r.text);
+  assert.match(r.text, /^Marked complete\. Your summary was over 400 characters and was cut at a sentence end/);
+  const line = db.get('SELECT status_line FROM agents WHERE id = ?', a.id)!.status_line as string;
+  assert.ok(line.length <= COMPLETE_SUMMARY_MAX && line.endsWith('change.'), line);
+});
+
+test('note_knowledge says plainly when a note names a Helm task, discussion or agent', () => {
+  const { project, a } = makeProject();
+  const byA = { name: a.name, agentId: a.id };
+  for (const id of ['task_0123456789', 'disc_abcdef0123', 'ag_0123abcdef']) {
+    const r = kn.writeNote(project.id, byA, note('Pitfalls', 'Parser', `The parser breaks on tabs (see ${id}).`), { agent: true }) as any;
+    assert.equal(r.error, `Not recorded: it names ${id}. A note may not name a Helm task, discussion, agent, report or preview (ids like task_…): every future agent reads it after that item is gone. Drop the id and state the fact itself.`);
+  }
 });

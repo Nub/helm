@@ -1,6 +1,7 @@
 import type { ModeView } from './projectmode';
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { Boundary, Presence } from './sessions';
+import { clearCache, confirmCached, readCached, writeCached } from './cache';
 
 // ---------- types (mirroring the server's rows) ----------
 
@@ -48,6 +49,8 @@ export type Project = {
   archived: number;
   /** Days without activity before an open discussion shows as cold; null: the server default. */
   cold_days?: number | null;
+  /** The GitHub repository ("owner/name") set by hand in Setup; null: the checkout's origin (server/github.ts). */
+  github_repo?: string | null;
   /** Minutes without activity after which a session ends; null: the server default. */
   session_idle_minutes?: number | null;
   /** Who answers permission requests: 'user', or 'director' (the director first; server/triage.ts). */
@@ -76,7 +79,6 @@ export type ProjectSummary = {
   /** Agents stopped with an error and not running again (server/agenterrors.ts). */
   errored?: number;
   /** Tasks that say they need the user while nothing is filed (no open request). */
-  unfiledNeeds?: number;
   /** running (Autopilot), queue_only, winding_down (Finish up), at_rest or stopped (server/projectmode.ts). */
   mode?: string;
   statusLine: string;
@@ -122,6 +124,8 @@ export type Agent = {
   toolbox_loaded?: string;
   /** 1 for a quick helper started with quick_job: short-lived, closed by Helm when its job ends. */
   quick?: number;
+  /** In a list, a finished agent's brief and result are cut short; GET /api/agents/:id has them whole. */
+  cut?: boolean;
 };
 export type Doc = {
   id: string;
@@ -206,7 +210,7 @@ export type Proposal = {
   note: string;
   created_at: number;
   decided_at: number | null;
-  fields: { field: 'title' | 'summary' | 'body' | 'tags' | 'section'; before: string; after: string }[];
+  fields: { field: 'title' | 'summary' | 'body' | 'tags' | 'section' | 'status'; before: string; after: string }[];
   stale: { field: 'title' | 'summary' | 'body' | 'tags' | 'section'; was: string; now: string }[];
 };
 /** The Spec side of a task page. */
@@ -253,6 +257,27 @@ export type IdeaCard = {
 };
 export type IdeaFrame = { id: string; name: string; x: number; y: number; w: number; h: number; discussion: { id: string; title: string; state: string } | null };
 export type IdeasBoard = { cards: IdeaCard[]; frames: IdeaFrame[] };
+/** The Project map, Home's Map view (server/map.ts mapView). */
+export type MapBox = { x: number; y: number; w: number; h: number };
+export type MapRegion = MapBox & { id: string; title: string };
+export type MapEntry = MapBox & { id: string; title: string; summary: string; status: string; pinned: boolean };
+export type MapTile = MapBox & {
+  id: string;
+  title: string;
+  state: TaskState;
+  pinned: boolean;
+  /** The entry it sits under ('unlinked' in the Unlinked region). */
+  entry: string;
+  now: string;
+  tone: 'run' | 'you' | 'idle' | 'done';
+  done_at: number | null;
+  /** Done in the last 24 h. */
+  recent: boolean;
+  done_when: { total: number; ticked: number };
+  thumb: Preview | null;
+};
+export type MapSince = '1d' | '7d' | 'all';
+export type ProjectMap = { since: MapSince; regions: MapRegion[]; entries: MapEntry[]; tiles: MapTile[]; arrows: { id: string; from: string; to: string }[]; links: { from: string; to: string }[] };
 export type InboxItem = {
   id: string;
   project_id: string;
@@ -306,6 +331,11 @@ export type Preview = {
   feedback?: { id: string; side: string; created_at: number }[];
   /** Its latest version's number (server/store.ts addPreview): earlier ones via /api/previews/:id/versions. */
   version?: number;
+  /** How it was captured, JSON (server/previews.ts PreviewRecipe; versions.tsx Recipe). */
+  recipe?: string | null;
+  commit_sha?: string | null;
+  /** In a list, long inline content is left out (null); GET /api/previews/:id has it. */
+  content_cut?: boolean;
 };
 export type JournalEntry = { id: number; agent_id: string | null; kind: string; phase: string; title: string; body: string; ts: number; task_id?: string | null };
 
@@ -314,8 +344,6 @@ export type DiscussionState = 'open' | 'stale' | 'settled' | 'archived';
 /** A link between a discussion and a task that came out of it. */
 export type ThreadLink = { id: string; title: string; state: TaskState | DiscussionState; kind?: 'task' | 'discussion' };
 export type Task = {
-  /** 1: marked "Review before it lands" (server/builder.ts isRisky); review is opt-in. */
-  risky?: number | null;
   /** The task it was merged into (server/merge.ts) and its title; the reports it is for. */
   merged_into?: string | null;
   merged_into_title?: string | null;
@@ -356,6 +384,8 @@ export type Task = {
   tier_reason?: string | null;
   /** 1 once the user set its tier (the task page): agents may not change it. */
   tier_pinned?: number;
+  /** The model its builders run on, when the user chose one (server/gptbuilder.ts): 'gpt' or 'claude'. */
+  backend?: 'gpt' | 'claude' | null;
   /** JSON list of the files or globs it will change (create_task touches). */
   touches?: string;
   /** Open tasks it waits for, and open tasks waiting for it (server/waits.ts). */
@@ -365,8 +395,12 @@ export type Task = {
   summary_at: number | null;
   created_at: number;
   updated_at: number;
-  /** Tokens its agents used while on it (server/usage.ts). */
+  /** Its work tokens: new input and output, subagents included, growing call by call (server/usage.ts). */
   tokens?: number;
+  /** The context its calls re-sent (cache reads and re-writes), apart from work. */
+  resent?: number;
+  /** Its first builder's starting size: the whole context of its first call, or null. */
+  start_context?: number | null;
   driver: Pick<Agent, 'id' | 'name' | 'status' | 'status_line' | 'progress' | 'checklist'> | null;
   doc: { id: string; kind: Doc['kind']; title: string; status: Doc['status'] } | null;
   /** Every goal or design it serves, the main one included. */
@@ -398,22 +432,24 @@ export type Task = {
   review_agent?: string | null;
   /** Active, but nobody has worked on it for a while. */
   stalled?: boolean;
+  /** Marked Stuck by the watchdog: its agent is mid-turn and silent since this time, still after Helm poked it (server/watchdog.ts). */
+  stuck_since?: number | null;
   /** Why the progress check flagged it (stuck, or costly for its value), or null (server/progress.ts). */
   check?: string | null;
   /** What it needs from the user, as the director wrote it (update_task needs_from_user), and the request carrying it. */
   needs_from_user?: string | null;
   needs_request_id?: string | null;
   /** It says it needs the user (summary, last post or needs_from_user) but no request is open: the sentence that says so. */
-  waiting_on_user_without_request?: boolean;
-  unfiled_need?: string | null;
   /** For a standing request holder: whose requests these are and what that agent is doing. */
   holder?: RequestHolder | null;
   /** The old Inbox's archive of answered requests (a request holder, not a discussion). */
   inbox_archive?: number;
   /** Its pinned proposal in brief, for list rows (server/pins.ts proposalSummary). */
   proposal?: ProposalSummary | null;
+  /** While Paused: the thread line saying who paused it and why (server/tasks.ts pauseView), shown with Resume. */
+  pause?: { key: string; ts: number; text: string } | null;
 };
-export type RequestHolder = { agent_id: string; agent_name: string; task_id?: string | null; context: string };
+export type RequestHolder = { agent_id: string | null; agent_name: string; task_id?: string | null; context: string };
 /** One pinned item: a preview or an attachment, with its one-line label. */
 export type PinnedItem = { pin_id: number; item_id: string; label: string; round: number; position: number; pinned_by: string; pinned_at: number; preview?: Preview; attachment?: Attachment };
 /** One round of a pinned proposal: its items, the question, the linked request and the choice once made. */
@@ -421,23 +457,28 @@ export type ProposalRound = { round: number; question: string; request: InboxIte
 export type PinnedProposal = ProposalRound & { earlier: ProposalRound[] };
 /** review: no proposal, these are the automatic "For review" pin's thumbnails (server/pins.ts). */
 export type ProposalSummary = { round: number; count: number; waiting: boolean; chosen: string | null; review?: boolean; thumbs: { label: string; url: string | null; kind: string }[] };
-/** One entry in a task's history (see taskTimeline on the server). */
-export type TimelineItem =
+/** One entry in a task's history (see taskTimeline on the server). A page cuts a long text (`truncated`); `full` is the path of the whole item. */
+export type TimelineItem = { truncated?: boolean; full?: string } & (
   | { key: string; ts: number; type: 'message' | 'summary' | 'state' | 'change' | 'spec' | 'proposal' | 'recipe' | 'consolidate' | 'findings' | 'entries'; author: 'user' | 'director' | 'system'; name: string; body: string; filed?: boolean; interject?: boolean; attachments?: Attachment[]; conclude?: { task: string; message: number } }
   | { key: string; ts: number; type: 'question'; inbox_id: string; request?: InboxItem }
   | { key: string; ts: number; type: 'answer'; title: string; status: string; body: string; attachments?: Attachment[] }
   | { key: string; ts: number; type: 'preview'; preview: Preview }
   | { key: string; ts: number; type: 'journal'; kind: string; title: string; body: string; name: string }
-  | { key: string; ts: number; type: 'consult'; kind: 'question' | 'review'; asker: string; manager: string; question: string; status: 'open' | 'answered' | 'dropped'; answer: string; verdict: 'accepted' | 'changes_needed' | null; answered_at: number | null };
+  | { key: string; ts: number; type: 'consult'; kind: 'question' | 'review'; asker: string; manager: string; question: string; status: 'open' | 'answered' | 'dropped'; answer: string; verdict: 'accepted' | 'changes_needed' | null; answered_at: number | null }
+);
 /** An open question or review request from an agent to its manager (server/consults.ts). */
 export type OpenConsult = { id: string; asker_id: string; manager_id: string; task_id: string | null; kind: 'question' | 'review'; blocking: number; created_at: number };
 /** The discussion a separately made task came from, with its discussion-era timeline (read-only). */
 export type Origin = { id: string; title: string; kind: 'task' | 'discussion'; state: TaskState | DiscussionState; timeline: TimelineItem[]; merged?: boolean };
 /** A notable change on a task (notableChange in server/tasks.ts); `key` is the history entry it jumps to. */
 export type TaskChange = { key: string; ts: number; kind: string; text: string };
+/** What a task taught us (server/discoveries.ts), newest first. */
+export type TaskDiscovery = { key: string; kind: 'finding' | 'dead_end' | 'decision' | 'knowledge'; text: string; link: string; ts: number; name: string };
 /** A shell command running for a task now (server/commands.ts): its plain-words label, the host of a heavy job, when it began. */
-export type RunningCommand = { id: string; agent_name: string | null; command: string; label: string; host_name: string | null; background: number; started_at: number; expected_ms: number | null };
-export type TaskDetail = { task: Task; agents: Agent[]; commands?: RunningCommand[]; proposal?: PinnedProposal | null; review?: { items: PinnedItem[]; from: number } | null; timeline: TimelineItem[]; reports?: Report[]; spec?: TaskSpec; origins?: Origin[]; changes?: TaskChange[]; periods?: Boundary[]; dashboards?: TaskScope | null; dashboard?: { id: string; title: string; state: string } | null; test_builds?: import('./testbuilds').TestBuild[]; references?: { spec: string[]; related: string[] } | null; parallel?: string | null; status?: import('./taskstatus').TaskStatusData | null; parts?: TaskPart[]; peer?: Discussion['peer'] };
+export type RunningCommand = { id: string; agent_name: string | null; command: string; label: string; host_id?: string | null; host_name: string | null; resource?: string | null; background: number; started_at: number; expected_ms: number | null; task_id?: string | null; task_title?: string | null; project_id?: string; project_name?: string | null; progress_n?: number | null; progress_total?: number | null; step?: string | null; helm_run?: number; stopped?: string | null };
+/** A task's agent waiting in a host resource's queue (server/hosts.ts queueEntryView). */
+export type QueuedJob = { id: string; task_id: string | null; task_title: string | null; agent_id: string; agent_name: string; host_id: string; host_name: string; resource: string; label: string; place: number; asked_at: number; activity: string; parked: boolean; wait_ms: number | null; behind: { agent_name: string; project_id: string; project_name: string; task_id: string | null; task_title: string | null } | null };
+export type TaskDetail = { task: Task; agents: Agent[]; commands?: RunningCommand[]; queue?: QueuedJob[]; proposal?: PinnedProposal | null; review?: { items: PinnedItem[]; from: number } | null; timeline: TimelineItem[]; timeline_total?: number; timeline_cursor?: string | null; version?: string; conclusion_proposed?: boolean; reports?: Report[]; spec?: TaskSpec; origins?: Origin[]; changes?: TaskChange[]; discoveries?: TaskDiscovery[]; periods?: Boundary[]; dashboards?: TaskScope | null; dashboard?: { id: string; title: string; state: string } | null; test_builds?: import('./testbuilds').TestBuild[]; references?: { spec: string[]; related: string[] } | null; parallel?: string | null; status?: import('./taskstatus').TaskStatusData | null; parts?: TaskPart[]; peer?: Discussion['peer'] };
 /** A piece of work folded into a task (server/taskparts.ts), with where it came from. */
 export type TaskPart = { id: number; title: string; body: string; kind: 'self' | 'task' | 'discussion' | 'message' | 'note'; source: { label: string; ref: string | null; excerpt?: string } };
 /** A discussion as listed: a question or idea kept as a thread (see server/discussions.ts). */
@@ -457,7 +498,9 @@ export type Discussion = Omit<Task, 'state' | 'kind'> & {
   peer?: { project_id: string; name: string; from: boolean; unread: boolean } | null;
 };
 /** A cross-project thread with a reply the user has not opened. */
-export type CrossThread = { id: string; title: string; peer: string };
+/** A cross-project thread's quiet line on Home: who spoke last (server/crossproject.ts crossLines). */
+export const crossLineText = (t: CrossThread) => (t.kind === 'sent' ? `Sent to ${t.peer}: ${t.title}` : `${t.peer} ${t.kind}: ${t.title}`);
+export type CrossThread = { id: string; title: string; peer: string; kind: 'sent' | 'asks' | 'replied'; unread: boolean; at: number };
 /** A user message in the director conversation that was filed under a discussion (or task). */
 export type FiledLink = { event_id: number; id: string; title: string; kind: 'task' | 'discussion' };
 export type HostClaim = {
@@ -470,6 +513,11 @@ export type HostClaim = {
   activity: string;
   created_at: number;
   updated_at: number;
+  /** A lease on a shared resource (heavy, gpu…) and when it ends; the task it is for. */
+  resource?: string | null;
+  expires_at?: number | null;
+  task_id?: string | null;
+  task_title?: string | null;
 };
 /** A machine projects can use. check_state: online, offline (unreachable), login (reachable, SSH login refused), unknown. */
 export type Host = {
@@ -489,6 +537,14 @@ export type Host = {
   checking: boolean;
   projects: { id: string; name: string }[];
   claims: HostClaim[];
+  jobs?: RunningCommand[];
+  resources?: HostResource[];
+  /** Declared resources as the form edits them ("gpu, camera:2"). */
+  resources_text?: string;
+  /** Processes on the GPU while nobody holds its lease ("python3 (2.1 GB)"), or null. */
+  gpu_alert?: string | null;
+  /** Rust projects that would share a compile cache here, when the host has no sccache (server/compilecache.ts). */
+  sccache_missing?: string[];
   /** Clean workspaces (server/hostwork.ts): the root on the host, PATH additions, a setup line, cache variables. */
   work_root?: string;
   work_env?: string;
@@ -497,12 +553,18 @@ export type Host = {
   /** Build folders a slot keeps between jobs, one per line (`CARGO_TARGET_DIR=target`); set: each project gets a slot. */
   work_keep?: string;
   platform?: 'linux' | 'macos' | 'windows';
+  /** The address the host reaches Helm at for transfers ('' = helm_url_default, this machine's LAN address). */
+  helm_url?: string;
+  helm_url_default?: string | null;
   /** The last live sample (server/hoststats.ts); null values show "—". */
   stats?: { cpu: number | null; load: string; cpus: number | null; mem: HostUsed | null; disk: HostUsed | null; gpus: { util: number | null; mem: HostUsed | null }[] } | null;
 };
 export type HostUsed = { used: number; total: number };
+/** A shared resource of a host (server/hosts.ts): its holders (leases) and FIFO queue across projects. */
+export type HostResource = { name: string; slots: number; label: string; holders: HostClaim[]; queue: HostQueued[] };
+export type HostQueued = { id: string; agent_id: string; agent_name: string; project_id: string; project_name: string; task_id: string | null; task_title: string | null; activity: string; asked_at: number };
 /** A job's clean workspace on a host (server/hostwork.ts). */
-export type HostWorkspace = { id: string; host_id: string; project_id: string; project: string | null; task_id: string | null; name: string; path: string; commit_sha: string; state: string; bytes: number | null; created_at: number; ended_at: number | null; slot?: number };
+export type HostWorkspace = { id: string; host_id: string; project_id: string; project: string | null; task_id: string | null; name: string; path: string; commit_sha: string; state: string; bytes: number | null; created_at: number; ended_at: number | null; slot?: number; transfer?: string; transfer_note?: string };
 /** HANDOFF.md at the project root (server/handoff.ts); offer says whether the Overview offers it to the director. */
 export type ProjectHandoff = { file: { name: string; mtime: number; size: number } | null; offer: 'new' | 'updated' | null };
 export type ProjectState = {
@@ -529,12 +591,17 @@ export type ProjectState = {
   discussions: Discussion[];
   /** Standing holders of task-less agents' permission requests with requests pending (server/requests.ts); never listed as discussions. */
   request_holders?: Discussion[];
-  /** Threads with other projects' directors holding an unread reply (server/crossproject.ts). */
+  /** Cross-project threads with recent activity or an unread reply: Home's quiet lines (server/crossproject.ts). */
   xthreads?: CrossThread[];
+  /** How many threads with other projects' directors there are (the From other projects view of Discussions). */
+  peer_threads?: number;
   /** Every request holder (standing holders and the old Inbox archive), for History. */
   request_records?: { id: string; title: string; state: string; inbox_archive: number }[];
   filed: FiledLink[];
   hosts: Host[];
+  /** Host jobs running now and agents queued for a host resource (server/commands.ts runningJobs, hosts.ts projectQueue). */
+  jobs?: RunningCommand[];
+  job_queue?: QueuedJob[];
   reports: ReportSummary;
   consults?: OpenConsult[];
   sections: DocSection[];
@@ -556,6 +623,9 @@ export type ProjectState = {
   releases?: { on: boolean; count: number };
   /** Helm's own project: its folder is the live-update repository (server/ownhelm.ts); Ship shows the Helm update for it. */
   own_helm?: boolean;
+  /** Totals of the lists carried only as a first page, and where each continues (server/pages.ts); absent from an older server. */
+  counts?: Record<StateLists, number>;
+  cursors?: Record<StateLists, string | null>;
 };
 export type AgentEvent = { id: number; agent_id: string; ts: number; kind: string; data: any };
 export type Meta = { models: { id: string; label: string }[]; projectsRoot: string; home: string };
@@ -579,11 +649,14 @@ export const setUnauthorizedHandler = (fn: () => void) => {
 };
 
 /** An open Spec work discussion and where it stands (a Review counts sections). */
-export type SpecWork = { discussion_id: string; mode: 'review' | 'revise' | 'create'; stop: boolean; done: number | null; total: number | null };
+export type SpecWork = { discussion_id: string; mode: 'review' | 'revise' | 'create' | 'shrink'; stop: boolean; done: number | null; total: number | null };
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
+  const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET');
+  // The user changed something: the stream's signals for it refetch at once, not after the usual pause.
+  if (method !== 'GET') actedAt = Date.now();
   const res = await fetch(path, {
-    method: opts.method ?? (opts.body !== undefined ? 'POST' : 'GET'),
+    method,
     headers: opts.body !== undefined ? { 'content-type': 'application/json' } : undefined,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     credentials: 'same-origin',
@@ -604,6 +677,7 @@ type StreamMsg =
   | { type: 'hosts' }
   | { type: 'toolbox' }
   | { type: 'disk' }
+  | { type: 'push' }
   | { type: 'runner' }
   | { type: 'project'; projectId: string }
   | { type: 'event'; projectId: string; agentId: string; event: AgentEvent }
@@ -655,7 +729,23 @@ export function useStream(fn: (m: StreamMsg) => void) {
  * before shows its last data at once while it is fetched again (stale while revalidate). Concurrent loads of a path
  * share one request; stream signals for it are coalesced into at most one refetch per REFRESH_MS.
  */
-type Entry = { data?: unknown; error: string | null; at: number; inflight: Promise<void> | null; timer: number | null; subs: Set<() => void>; used: number };
+type Entry = {
+  data?: unknown;
+  error: string | null;
+  at: number;
+  inflight: Promise<void> | null;
+  timer: number | null;
+  subs: Set<() => void>;
+  used: number;
+  /** The data's ETag, sent back so an unchanged answer is a 304 with no body. */
+  etag?: string;
+  /** When the server last confirmed the data (an answer, or a 304); from the device cache, when it was saved. */
+  okAt?: number;
+  /** The last load failed while data was shown: the data may be old (see useStaleSince). */
+  failed?: boolean;
+  /** Reading the device cache for this path (first use only). */
+  hydrate?: Promise<void>;
+};
 const cache = new Map<string, Entry>();
 /** A burst of stream signals (an agent working) refetches a path at most this often. */
 const REFRESH_MS = 1000;
@@ -665,12 +755,31 @@ const refreshMs = (path: string) => (/^\/api\/(needs|projects|runner|toolbox\/co
 /** A path loaded this recently is not loaded again just because another hook mounted on it. */
 const FRESH_MS = 1500;
 const MAX_ENTRIES = 120;
+/** For this long after the user's own change (any non-GET call), stream signals refetch at once: what they did shows. */
+const ACTED_MS = 3000;
+let actedAt = 0;
 
 function entryOf(path: string): Entry {
   let e = cache.get(path);
   if (!e) {
-    e = { error: null, at: 0, inflight: null, timer: null, subs: new Set(), used: Date.now() };
-    cache.set(path, e);
+    const n: Entry = { error: null, at: 0, inflight: null, timer: null, subs: new Set(), used: Date.now() };
+    e = n;
+    cache.set(path, n);
+    // The device's copy shows at once while the path is revalidated.
+    n.hydrate = readCached(path).then(
+      (rec) => {
+        if (!rec || n.data !== undefined) return;
+        try {
+          n.data = JSON.parse(rec.text);
+        } catch {
+          return;
+        }
+        n.etag = rec.etag;
+        n.okAt = rec.at;
+        n.subs.forEach((fn) => fn());
+      },
+      () => {},
+    );
     // Forget the least recently used paths nobody shows.
     if (cache.size > MAX_ENTRIES) {
       const idle = [...cache].filter(([, x]) => !x.subs.size).sort((x, y) => x[1].used - y[1].used);
@@ -681,24 +790,54 @@ function entryOf(path: string): Entry {
   return e;
 }
 
+/** The request waits for the device cache read (its ETag makes an unchanged answer a bodiless 304), but no longer than this. */
+const HYDRATE_WAIT_MS = 2000;
+
+/** GET a live path, revalidating the data we have: 'same' when the server answered 304 (unchanged, no body). */
+async function fetchLive(path: string, etag: string | undefined): Promise<{ same: true } | { same: false; data: unknown; text: string; etag: string }> {
+  const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store', headers: etag ? { 'if-none-match': etag } : undefined });
+  if (res.status === 304) return { same: true };
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = JSON.parse(text);
+  } catch {}
+  if (res.status === 401) onUnauthorized();
+  if (!res.ok) throw new ApiError(data?.error ?? `Request failed (${res.status})`, res.status, data);
+  return { same: false, data, text, etag: res.headers.get('etag') ?? '' };
+}
+
 function loadPath(path: string): Promise<void> {
   const e = entryOf(path);
   if (e.inflight) return e.inflight;
-  e.inflight = api(path)
+  const wait = e.hydrate ? Promise.race([e.hydrate, new Promise((r) => setTimeout(r, HYDRATE_WAIT_MS))]) : Promise.resolve();
+  e.inflight = wait
+    .then(() => fetchLive(path, e.data !== undefined ? e.etag : undefined))
     .then(
-      (d) => {
-        e.data = d;
+      (r) => {
+        const now = Date.now();
+        if (r.same) confirmCached(path, now);
+        else {
+          e.data = r.data;
+          e.etag = r.etag || undefined;
+          if (r.etag) writeCached({ key: path, text: r.text, etag: r.etag, at: now });
+        }
+        e.okAt = now;
         e.error = null;
+        e.failed = false;
       },
       (err: any) => {
-        // A failed refetch keeps the last data; the error shows only while there is none.
+        // A failed refetch keeps the last data; the error shows only while there is none, and the data is marked as
+        // possibly old (useStaleSince).
         e.error = err?.message ?? 'Request failed';
+        e.failed = e.data !== undefined;
       },
     )
     .finally(() => {
       e.at = Date.now();
       e.inflight = null;
       e.subs.forEach((fn) => fn());
+      staleSubs.forEach((fn) => fn());
     });
   return e.inflight;
 }
@@ -713,10 +852,12 @@ export function prefetch(path: string) {
 function scheduleRefresh(path: string) {
   const e = entryOf(path);
   if (e.timer) return;
-  const wait = Math.max(250, refreshMs(path) - (Date.now() - e.at));
+  const wait = Date.now() - actedAt < ACTED_MS ? 30 : Math.max(250, refreshMs(path) - (Date.now() - e.at));
   e.timer = window.setTimeout(() => {
     e.timer = null;
-    void loadPath(path);
+    // A load already under way may have read the data before this change: load again after it.
+    if (e.inflight) void e.inflight.then(() => loadPath(path));
+    else void loadPath(path);
   }, wait);
 }
 
@@ -751,6 +892,39 @@ export function useLive<T>(path: string | null, shouldRefresh: (m: StreamMsg) =>
   const reload = useCallback(() => (path ? loadPath(path) : Promise.resolve()), [path]);
   const e = path ? cache.get(path) : undefined;
   return { data: (e?.data as T | undefined) ?? null, error: e && e.data === undefined ? e.error : null, reload };
+}
+
+/**
+ * When the oldest data on screen was last confirmed by the server, if any of it could not be revalidated (offline, an
+ * error): the app shows "as of <time>" so cached content is never stale without saying so. null when all is current.
+ */
+export function useStaleSince(): number | null {
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    const on = () => rerender();
+    staleSubs.add(on);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', on);
+    return () => {
+      staleSubs.delete(on);
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', on);
+    };
+  }, []);
+  let oldest: number | null = null;
+  for (const e of cache.values()) {
+    if (!e.subs.size || e.data === undefined || !e.okAt) continue;
+    if (e.failed) oldest = Math.min(oldest ?? e.okAt, e.okAt);
+  }
+  return oldest;
+}
+const staleSubs = new Set<() => void>();
+
+/** Signed out: forget every answer, in memory and on the device. */
+export function forgetLive() {
+  for (const e of cache.values()) if (e.timer) clearTimeout(e.timer);
+  cache.clear();
+  return clearCache();
 }
 
 /**
@@ -971,3 +1145,93 @@ export type TaskScope = {
   rows: { tile_id: string; tile: string; kind: string; dashboard_id: string; dashboard: string; status: string; reason: string; files: string[]; docs: string[]; at: number }[];
   reviews: { agent_name: string; decision: string; note: string; changes: string[]; created_at: number }[];
 };
+
+/** A glossary term (server/glossary.ts): its preferred name, meaning, acronym and other wordings, and links. */
+export type Term = {
+  id: string;
+  project_id: string;
+  name: string;
+  meaning: string;
+  acronym: string;
+  aliases: string[];
+  links: string[];
+  proposed: boolean;
+  uses: number;
+  created_at: number;
+  updated_at: number;
+};
+export type TermEvent = { ts: number; who: string; agent_id: string | null; thread_id: string | null; action: string; detail: string };
+export type TermDetail = Term & { history: TermEvent[] };
+
+/** A project tool (server/projecttools.ts): what the project built for repeated use, not the Toolbox. */
+export type ProjectTool = {
+  id: string;
+  project_id: string;
+  name: string;
+  purpose: string;
+  when_to_use: string;
+  kind: 'command' | 'guided';
+  command: string;
+  folder: string;
+  host: string;
+  duration: string;
+  steps: string;
+  produces: string;
+  /** A command tool's output files, one per line. */
+  outputs: string;
+  task_id: string | null;
+  created_at: number;
+  updated_at: number;
+};
+/** A run: kind 'task' filed a Scheduled Routine task; kind 'command' Helm ran itself (task_id: the task it ran inside, or ''). */
+export type ToolRun = {
+  id: number; tool_id: string; kind: 'task' | 'command'; task_id: string; topic: string; who: string; at: number; task_title: string | null; task_state: string | null;
+  status: '' | 'starting' | 'queued' | 'running' | 'done' | 'failed' | 'cancelled'; error: string; finished_at: number | null;
+  job: { progress_n: number | null; progress_total: number | null; step: string | null; host: string | null } | null;
+  preview: { id: string; title: string; kind: string; at: number } | null;
+};
+export type ProjectToolRow = ProjectTool & { last_run: ToolRun | null };
+export type ProjectToolDetail = ProjectTool & { built_by: { id: string; title: string; state: string } | null; runs: ToolRun[]; history: { ts: number; who: string; action: string; detail: string }[]; last_preview: Preview | null };
+
+// ---------- lists paged on demand ----------
+
+/** The lists the project state carries only the first page of (server/pages.ts): their totals and where each continues. */
+export type StateLists = 'tasks_closed' | 'agents_past' | 'journal' | 'previews';
+
+/**
+ * Earlier pages of a list whose first page the caller already has (the project state's, or an endpoint's), loaded when
+ * the user asks (`more`). `path` is the list's endpoint without `before`; `cursor` where the first page ends (null:
+ * nothing earlier). `items` are the loaded earlier rows only, oldest last; the caller puts them after its first page,
+ * dropping any id the first page has (a row that changed moves to the first page on the next refetch). Changing `path`
+ * or `cursor`'s list (a new filter) starts again; a refetch of the first page with a new cursor keeps what is loaded.
+ */
+export function usePages<T extends { id: string | number }>(path: string | null, field: string, cursor: string | null | undefined) {
+  const [state, setState] = useState<{ path: string | null; items: T[]; next: string | null | undefined; busy: boolean; error: string | null }>({ path, items: [], next: undefined, busy: false, error: null });
+  const cur = state.path === path ? state : { path, items: [] as T[], next: undefined, busy: false, error: null };
+  useEffect(() => {
+    if (state.path !== path) setState({ path, items: [], next: undefined, busy: false, error: null });
+  }, [path]);
+  const next = cur.next === undefined ? cursor : cur.next;
+  const more = useCallback(async () => {
+    if (!path || !next || cur.busy) return;
+    setState((s) => ({ ...(s.path === path ? s : cur), busy: true, error: null }));
+    try {
+      const d = await api<Record<string, any>>(`${path}${path.includes('?') ? '&' : '?'}before=${encodeURIComponent(next)}`);
+      const rows = (d[field] ?? []) as T[];
+      setState((s) => {
+        const base = s.path === path ? s : cur;
+        const seen = new Set(base.items.map((r) => r.id));
+        return { path, items: [...base.items, ...rows.filter((r) => !seen.has(r.id))], next: d.cursor ?? null, busy: false, error: null };
+      });
+    } catch (e: any) {
+      setState((s) => ({ ...(s.path === path ? s : cur), busy: false, error: e?.message ?? 'Could not load more' }));
+    }
+  }, [path, next, cur.busy]);
+  return { items: cur.items, more: path && next ? more : null, busy: cur.busy, error: cur.error };
+}
+
+/** First page plus earlier pages, without repeats: the first page's copy of a row wins (it is the fresher). */
+export function withEarlier<T extends { id: string | number }>(first: T[], earlier: T[]): T[] {
+  const ids = new Set(first.map((r) => r.id));
+  return [...first, ...earlier.filter((r) => !ids.has(r.id))];
+}

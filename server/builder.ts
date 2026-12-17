@@ -12,17 +12,18 @@ import { diskLevel } from './disk.ts';
 import { BUILDER_PROMPT_TEXT } from './builderprompt.ts';
 import { subagentsOn } from './subagents.ts';
 import { SKIPPED_NOTE, adherence, strictUnlinked } from './specadherence.ts';
+import { takeProposals } from './glossary.ts';
 
 /**
  * Builders (the only way a project runs; team mode and the standing Builder were retired): Helm starts a fresh builder
  * for each task when it is Scheduled or started (dispatch.ts), several side by side when their files do not overlap.
  * Each works in its own worktree, merges, finishes through the gates and is closed. The director is woken for the
- * user's messages, a builder's questions, the review of a task marked for review, a progress check stopping a task
+ * user's messages, a builder's questions, a progress check stopping a task
  * (re-plan), and one batch record (journal; batchclerk.ts runs the checks) when nothing is left running or queued, or
  * BATCH_SIZE tasks have finished since the last one.
  *
- * Review is opt-in: only a task marked "Review before it lands" (tasks.risky = 1, by the user or the director) goes
- * through request_review before it lands. Nothing else is reviewed, and Helm never judges it from the text.
+ * Nothing is reviewed before it lands: a task lands on its own check and the batch checks (tasks.risky, the old
+ * "Review before it lands" mark, is no longer read).
  */
 
 export const BUILDER_AREA = 'builder';
@@ -32,9 +33,6 @@ export const BUILDER_PROMPT = BUILDER_PROMPT_TEXT;
 
 /** Every project runs with builders: the Team way of working is gone (its setting too). */
 export const builderMode = (_projectId?: string) => true;
-
-/** Marked "Review before it lands" (tasks.risky = 1): the only tasks reviewed before they land. */
-export const isRisky = (t: Row): boolean => t.risky === 1;
 
 /** The builder role every project's structure holds (idempotent). Returns whether it changed. */
 export function ensureBuilderArea(s: { root: string; roles: Row[] }): boolean {
@@ -113,8 +111,10 @@ export async function batchNote(project: Row): Promise<boolean> {
   // The full checks for this batch (batchclerk.ts): started here; a failure wakes the director, a pass does the
   // project's step. The batch itself is a journal record: a passing batch wakes no one.
   const checks = await batchChecks(project, rows.map((r) => r.task_id as string));
+  // Terms builders proposed meanwhile (glossary.ts): the director decides on them when it reads the record.
+  const terms = takeProposals(project.id);
   const title = `Batch: ${rows.length} task${rows.length === 1 ? '' : 's'} finished by builders`;
-  addJournal(project.id, null, 'status', title, `${left}\n${lines.join('\n')}${checks ? `\n${checks}` : ''}`);
+  addJournal(project.id, null, 'status', title, `${left}\n${lines.join('\n')}${checks ? `\n${checks}` : ''}${terms ? `\n${terms}` : ''}`);
   for (const r of rows) {
     const t = getTask(r.task_id);
     if (t) addTaskMessage(t, HELM, 'Recorded in the batch journal entry; the full checks run on it.', 'state');

@@ -104,3 +104,29 @@ test('the endpoint: signed in only, scoped to the project, grouped in order, pro
   assert.deepEqual((await get('/api/search?q=a&project=p_a')).json().groups, []);
   await app.close();
 });
+
+test('find: nothing has every word, so most words match and the result says so', () => {
+  const none = renderFind('p_a', 'search zzzunmatched');
+  assert.match(none, /close match/);
+  assert.match(none, /Search bar on Home/);
+  assert.match(renderFind('p_a', 'zzzone zzztwo'), /^Nothing on this project/);
+  assert.doesNotMatch(renderFind('p_a', 'search home'), /close match/);
+});
+
+test('read_thread pages newest first; read_preview caps text', async () => {
+  const { renderThread, renderPreview, THREAD_PAGE, PREVIEW_CHARS } = await import('./readtools.ts');
+  const t = createTask('p_a', { title: 'Long thread', state: 'waiting', origin: 'user' }, by);
+  for (let i = 1; i <= THREAD_PAGE + 3; i++)
+    db.run('INSERT INTO task_messages (task_id, author, author_name, body, created_at) VALUES (?,?,?,?,?)', t.id, 'user', 'You', `message ${i}`, T + i);
+  const p1 = renderThread(t.id);
+  assert.match(p1, new RegExp(`of ${THREAD_PAGE + 4}, newest first. Older: page 2`));
+  assert.ok(p1.indexOf(`message ${THREAD_PAGE + 3}`) < p1.indexOf('message 10'));
+  assert.ok(!p1.includes("message 1\n"));
+  const p2 = renderThread(t.id, 2);
+  assert.match(p2, /message 1\b/);
+  assert.match(p2, /You: message 1\b/);
+  const long = renderPreview({ title: 'T', kind: 'markdown', content: 'x'.repeat(PREVIEW_CHARS + 50), file: 'a/b.md' });
+  assert.match(long, /cut at/);
+  assert.match(long, /a\/b\.md/);
+  assert.match(renderPreview({ title: 'S', kind: 'image', file: 'x.png' }), /x\.png.*Read/);
+});

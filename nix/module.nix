@@ -37,7 +37,7 @@
           "/run/current-system/sw/bin"
           "${cfg.package.nodejs}/bin"
         ]
-        # The tools agents are promised (the Spec's hosting entry): a headless browser, ffmpeg and the GitHub CLI.
+        # The tools agents are promised (the Spec's hosting entry): a headless browser, ffmpeg, the GitHub CLI and sccache.
         ++ map (p: "${lib.getBin p}/bin") cfg.agentTools
         ++ map (p: "${lib.getBin p}/bin") cfg.extraPath
         # git for the dashboard's view of what an update would bring (server/liveupdate.ts).
@@ -51,6 +51,7 @@
     }
     // optionalAttrs (cfg.projectsRoot != null) {HELM_PROJECTS = cfg.projectsRoot;}
     // optionalAttrs cfg.lanNoLogin {HELM_LAN_NO_LOGIN = "1";}
+    // optionalAttrs (cfg.runnerMemoryLow != null) {HELM_RUNNER_MEMORY_LOW = cfg.runnerMemoryLow;}
     // optionalAttrs (cfg.nginx.enable && cfg.nginx.signedInBy != null) {HELM_TRUST_PROXY_SIGNIN = cfg.nginx.signedInBy;}
     // optionalAttrs (cfg.lanAllowedHosts != []) {HELM_LAN_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.lanAllowedHosts;}
     // optionalAttrs lu.enable {
@@ -248,9 +249,54 @@ in {
 
     agentTools = mkOption {
       type = types.listOf types.package;
-      default = [pkgs.chromium pkgs.ffmpeg pkgs.gh];
-      defaultText = lib.literalExpression "[ pkgs.chromium pkgs.ffmpeg pkgs.gh ]";
-      description = "Tools every agent finds on its PATH: a headless browser (screenshots, helm-ui-check), ffmpeg and the GitHub CLI. Set to [] to leave them out.";
+      default = [pkgs.chromium pkgs.ffmpeg pkgs.gh pkgs.sccache];
+      defaultText = lib.literalExpression "[ pkgs.chromium pkgs.ffmpeg pkgs.gh pkgs.sccache ]";
+      description = "Tools every agent finds on its PATH: a headless browser (screenshots, helm-ui-check), ffmpeg, the GitHub CLI and sccache (the shared compile cache). Set to [] to leave them out.";
+    };
+
+    memoryHigh = mkOption {
+      type = types.nullOr types.str;
+      default = "65%";
+      example = "24G";
+      description = ''
+        Soft memory limit of the runner unit (helm.service, where agents and their builds run): above it the kernel
+        reclaims and slows the unit down. A size or a percentage of RAM (systemd MemoryHigh=); null for none.
+      '';
+    };
+
+    memoryMax = mkOption {
+      type = types.nullOr types.str;
+      default = "75%";
+      example = "28G";
+      description = ''
+        Hard memory limit of the runner unit (systemd MemoryMax=). At it the kernel kills inside the unit, and Helm
+        makes that an agent's process: agents' Claude processes and everything they run start with oom_score_adj
+        800, the runner with -500 (OOMScoreAdjust). The unit keeps running (OOMPolicy=continue), and the agent is told
+        its command was killed for memory. Null for none.
+      '';
+    };
+
+    runnerMemoryLow = mkOption {
+      type = types.nullOr (types.strMatching "[0-9]+(\\.[0-9]+)?[KMGT]?");
+      default = "2G";
+      example = "1G";
+      description = ''
+        Memory kept for the runner itself inside its unit. Agents' builds share the unit's caps with the runner; without
+        this, a build at memoryHigh gets the runner's own memory swapped out and it stalls for minutes (messages to
+        agents wait). The unit is delegated (Delegate=memory): the runner moves into <unit>/runner with this as
+        memory.low, and everything it starts into <unit>/agents (server/memgroups.ts). A size (systemd syntax, no
+        percentage); null for no split.
+      '';
+    };
+
+    memorySwapMax = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "4G";
+      description = ''
+        Swap the runner unit may use (systemd MemorySwapMax=). memoryMax counts RAM only: with a large or zram swap,
+        builds can still fill it and the machine. Null for no limit.
+      '';
     };
 
     extraPath = mkOption {
@@ -493,14 +539,29 @@ in {
             then "runner"
             else "all"
           }";
-          Restart = "on-failure";
+          # Up again whatever ended it, an OOM kill included; a stop through systemctl stays stopped.
+          Restart = "always";
           RestartSec = 3;
+          # When memory runs out, agents' processes go first (oom_score_adj 800, server/oom.ts), then this.
+          OOMScoreAdjust = -500;
+          # A kernel OOM kill inside the unit (an agent's build at memoryMax) does not stop the runner and every agent.
+          OOMPolicy = "continue";
           # On stop only Helm gets SIGTERM: it closes its agents' Claude processes itself, then whatever is left in
           # the cgroup (an agent's stray dev server, say) is killed, so a restart never leaves orphans behind.
           KillMode = "mixed";
           TimeoutStopSec = 30;
           # Deliberately no sandboxing (ProtectHome, ProtectSystem, PrivateTmp, NoNewPrivileges, ...): agents are
           # this user doing real work, and need the whole home, ssh keys, nix, git, sudo and the Claude login.
+        }
+        # A cap on agents' builds: the kernel's kill inside it lands on an agent's process (the scores above).
+        // lib.optionalAttrs (cfg.memoryHigh != null) {MemoryHigh = cfg.memoryHigh;}
+        // lib.optionalAttrs (cfg.memoryMax != null) {MemoryMax = cfg.memoryMax;}
+        // lib.optionalAttrs (cfg.memorySwapMax != null) {MemorySwapMax = cfg.memorySwapMax;}
+        # The runner's memory apart from its agents' (runnerMemoryLow): the unit's memory controller is the runner's to
+        # split, and the unit's own protection covers the runner's group under machine-wide pressure as well.
+        // lib.optionalAttrs (cfg.runnerMemoryLow != null) {
+          Delegate = "memory";
+          MemoryLow = cfg.runnerMemoryLow;
         };
       };
 
@@ -526,7 +587,13 @@ in {
           Group = cfg.group;
           WorkingDirectory = home;
           ExecStart = "${lib.getExe start} web";
-          Restart = "on-failure";
+          # Up again after any end, an OOM kill or an earlyoom SIGTERM (Helm then exits 0) included, but helm-start's
+          # 78: it stays down beside a runner from before the split. A stop through systemctl stays stopped.
+          Restart = "always";
+          SuccessExitStatus = "78";
+          RestartPreventExitStatus = "78";
+          OOMScoreAdjust = -500;
+          OOMPolicy = "continue";
           RestartSec = 2;
           TimeoutStopSec = 15;
           # Light hardening only: the dashboard creates and clones projects anywhere in the home, serves files from
@@ -648,6 +715,14 @@ in {
             limit_req_status 429;
             proxy_buffering off;
             proxy_read_timeout 1h;
+          '';
+          # Hosted sites' files (server/sitesweb.ts). The signed-in /sites/ address (gated, under "/") redirects here with
+          # a key that opens one site version for some hours. The site runs sandboxed in an opaque origin, so its own
+          # requests carry no sign-in cookie: this location is outside the gate. Only GET and HEAD, never the
+          # X-Helm-Signed-In header; Helm answers 404 to anything but a live key. The key is in the URL: no access log.
+          locations."^~ /site-files/" = proxyTo ''
+            access_log off;
+            limit_except GET { deny all; }
           '';
           # Static and public: browsers fetch the web app manifest (and with it the icons) without cookies.
           locations."= /manifest.webmanifest" = proxyTo "";

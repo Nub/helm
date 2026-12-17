@@ -4,7 +4,7 @@ import { basename, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ARTIFACT_DIR } from './config.ts';
-import { all, db, get, newId, now, run } from './db.ts';
+import { addColumn, all, db, get, newId, now, run } from './db.ts';
 import type { Row } from './db.ts';
 import { touchProject } from './store.ts';
 
@@ -48,9 +48,7 @@ CREATE TABLE IF NOT EXISTS download_log (
   address TEXT NOT NULL DEFAULT ''
 );`);
 // A link to a test build's file (testbuilds.ts): kind 'test', release_id the build, artifact_id its recipe_tests row.
-try {
-  db.exec("ALTER TABLE download_links ADD COLUMN kind TEXT NOT NULL DEFAULT 'release'");
-} catch {}
+addColumn('download_links', 'kind', "TEXT NOT NULL DEFAULT 'release'");
 
 const MIN = 60_000;
 /** How long a link may last: the page's choices. */

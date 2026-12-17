@@ -3,7 +3,9 @@
  *
  * The decision is a pure function of the TCP peer address, the request headers, the method and the settings, so it
  * can be checked case by case without a network. Anything it refuses falls back to the normal passphrase cookie,
- * so turning this on never breaks a client that works without it.
+ * so turning this on never breaks a client that works without it. With a sign-in gate set (HELM_TRUST_PROXY_SIGNIN,
+ * decideProxySignIn below) there is no passphrase: this and the gate are the only ways in, and anything both refuse
+ * gets 401 (api.ts).
  *
  * What each check is for:
  *

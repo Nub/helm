@@ -196,25 +196,83 @@ export function pathsOf(t: Row): string[] {
   return namedPaths(`${t.title}\n${t.description ?? ''}`).filter((p) => !broadFolder(p));
 }
 
-const isGlob = (p: string) => /[*?]/.test(p);
-const literalPrefix = (p: string) => p.slice(0, p.search(/[*?]/));
-const globRe = (g: string) =>
-  new RegExp(`^${g.split(/(\*\*\/?|\*|\?)/).map((part) => (part.startsWith('**') ? '.*' : part === '*' ? '[^/]*' : part === '?' ? '[^/]' : part.replace(/[.+^${}()|[\]\\]/g, (c) => `\\${c}`))).join('')}$`);
+const MAX_EXPANSIONS = 64;
 
-/** Whether two paths (files, folders or globs) may name the same file. */
-export function pathsOverlap(a: string, b: string): boolean {
-  const x = a.replace(/\/+$/, '');
-  const y = b.replace(/\/+$/, '');
-  if (x === y) return true;
-  if (isGlob(x) && isGlob(y)) {
-    const px = literalPrefix(x);
-    const py = literalPrefix(y);
-    return px.startsWith(py) || py.startsWith(px);
+/** A glob's brace sets expanded ("a/{b,c}/*" → "a/b/*", "a/c/*"); null when there would be too many to tell. */
+function expandBraces(g: string): string[] | null {
+  const open = g.indexOf('{');
+  if (open < 0) return [g];
+  let depth = 0;
+  let close = -1;
+  const commas: number[] = [];
+  for (let i = open; i < g.length; i++) {
+    if (g[i] === '{') depth++;
+    else if (g[i] === '}' && --depth === 0) {
+      close = i;
+      break;
+    } else if (g[i] === ',' && depth === 1) commas.push(i);
   }
-  if (isGlob(x)) return globRe(x).test(y) || literalPrefix(x).startsWith(`${y}/`);
-  if (isGlob(y)) return globRe(y).test(x) || literalPrefix(y).startsWith(`${x}/`);
-  // A folder holds what is under it.
-  return x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+  if (close < 0) return [g]; // An unclosed brace is a literal.
+  const cuts = [open, ...commas, close];
+  const out: string[] = [];
+  for (let k = 0; k + 1 < cuts.length; k++) {
+    const rest = expandBraces(g.slice(0, open) + g.slice(cuts[k] + 1, cuts[k + 1]) + g.slice(close + 1));
+    if (!rest) return null;
+    out.push(...rest);
+    if (out.length > MAX_EXPANSIONS) return null;
+  }
+  return out;
+}
+
+/**
+ * Whether one sequence could match both patterns, where `star` items match any run of items (none included) and
+ * `same` says whether two other items can match one item. Memoised over (i, j).
+ */
+function seqsIntersect<T>(p: T[], q: T[], star: (x: T) => boolean, same: (a: T, b: T) => boolean): boolean {
+  const seen = new Map<number, boolean>();
+  const f = (i: number, j: number): boolean => {
+    const key = i * (q.length + 1) + j;
+    const had = seen.get(key);
+    if (had !== undefined) return had;
+    let r: boolean;
+    if (i === p.length && j === q.length) r = true;
+    else if (i < p.length && star(p[i])) r = f(i + 1, j) || (j < q.length && f(i, j + 1));
+    else if (j < q.length && star(q[j])) r = f(i, j + 1) || (i < p.length && f(i + 1, j));
+    else r = i < p.length && j < q.length && same(p[i], q[j]) && f(i + 1, j + 1);
+    seen.set(key, r);
+    return r;
+  };
+  return f(0, 0);
+}
+
+/** Whether one path segment could match both segment patterns (`*` any run of characters, `?` one; `[…]` undecided). */
+function segmentsIntersect(a: string, b: string): boolean {
+  if (a.includes('[') || b.includes('[')) return true; // Character classes: conservative.
+  return seqsIntersect([...a], [...b], (c) => c === '*', (x, y) => x === y || x === '?' || y === '?');
+}
+
+/** Whether one path could match both globs: a `**` segment is any number of segments, `*` and `?` stay within one. */
+const globsIntersect = (a: string, b: string) => seqsIntersect(a.split('/'), b.split('/'), (s) => s === '**', segmentsIntersect);
+
+const isGlob = (p: string) => /[*?[{]/.test(p);
+// A last segment with an extension ("x.ts", not ".claude") names a file, not a folder holding more.
+const looksLikeFile = (p: string) => /[^/.][^/]*\.[A-Za-z0-9]{1,8}$/.test(p);
+const normPath = (p: string) => p.trim().replace(/^\.\//, '').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+
+/**
+ * Whether two paths (files, folders or globs) may name the same file: could one path match both? A plain path stands
+ * for itself and, unless it looks like a file, everything under it (a folder holds what is in it); brace sets are expanded first, and only what
+ * cannot be told (too many alternatives, character classes) counts as overlapping.
+ */
+export function pathsOverlap(a: string, b: string): boolean {
+  const x = normPath(a);
+  const y = normPath(b);
+  if (x === y) return true;
+  const xs = expandBraces(x);
+  const ys = expandBraces(y);
+  if (!xs || !ys) return true;
+  const pattern = (p: string) => (isGlob(p) || looksLikeFile(p) ? p : `${p}/**`);
+  return xs.some((p) => ys.some((q) => globsIntersect(pattern(p), pattern(q))));
 }
 
 

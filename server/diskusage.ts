@@ -7,12 +7,15 @@ import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { bus } from './bus.ts';
 import { ARTIFACT_DIR, DATA_DIR } from './config.ts';
-import { all, db, get, newId, now, run } from './db.ts';
+import { addColumn, all, db, get, newId, now, run } from './db.ts';
 import type { Row } from './db.ts';
 import { LIVE } from './liveupdate.ts';
 import { addJournal, getProject } from './store.ts';
 import { gb, holdsFor } from './disk.ts';
 import { dashboardBytes, fileDir } from './dashboards.ts';
+import { SITES_DIR, siteUsage } from './sites.ts';
+import { capGb, localCacheRoot } from './compilecache.ts';
+import { compileCachesOf } from './hostwork.ts';
 
 /**
  * Disk tracking: what each project, its worktrees and the folders its agents registered take on disk, and what Helm
@@ -68,7 +71,7 @@ CREATE TABLE IF NOT EXISTS disk_sizes (
 `);
 // A worktree's fork point from the main checkout's branch when registered: the base for what a task changed in it
 // (tilescope.ts), which merge-base alone loses once the branch is merged.
-if (!(db.prepare('PRAGMA table_info(artifacts)').all() as { name: string }[]).some((c) => c.name === 'base_commit')) db.exec('ALTER TABLE artifacts ADD COLUMN base_commit TEXT');
+addColumn('artifacts', 'base_commit', 'TEXT');
 
 export const ARTIFACT_KINDS = ['worktree', 'build', 'scratch', 'other'] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
@@ -197,9 +200,9 @@ export function measuring(): number {
 
 // ---------- the project's places ----------
 
-const inside = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+export const inside = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 const strictlyInside = (path: string, root: string) => path !== root && inside(path, root);
-const real = (p: string) => {
+export const real = (p: string) => {
   try {
     return realpathSync(p);
   } catch {
@@ -270,7 +273,7 @@ const DATA_NAME = /^(data|db|database|databases|backups?|storage|uploads|secrets
 /** Files that hold secrets or configuration. */
 const SECRET_FILE = /^\.env(\..*)?$|^\.envrc$|\.(pem|key|kdbx)$|^id_(rsa|ed25519|ecdsa)$/i;
 /** Folders in /tmp that belong to running programs, not to work. */
-const SYSTEM_TMP = /^(tmux-|ssh-|\.X11|\.ICE|systemd-private-|claude-|cc-socks|nix-|user\/|pulse-|dbus-|runtime-)/;
+export const SYSTEM_TMP = /^(tmux-|ssh-|\.X11|\.ICE|systemd-private-|claude-|cc-socks|nix-|user\/|pulse-|dbus-|runtime-)/;
 const PROTECTED_BRANCHES = ['main', 'master', 'release', 'trunk', 'develop'];
 const FINISHED_AGENT = ['done', 'closed'];
 
@@ -293,23 +296,32 @@ function liveUsers(r: string, except?: string): string[] {
 }
 
 /** A running process of this user whose working folder is `r` or inside it. */
-function processIn(r: string): number | null {
+export function processIn(r: string, cwds: ProcessCwd[] = processCwds()): number | null {
+  for (const c of cwds) if (inside(c.cwd, r)) return c.pid;
+  return null;
+}
+
+export type ProcessCwd = { pid: number; cwd: string };
+
+/** Every process's working folder (those this user can read). One pass over /proc, for many processIn questions. */
+export function processCwds(): ProcessCwd[] {
   let pids: string[] = [];
   try {
     pids = readdirSync('/proc').filter((n) => /^\d+$/.test(n));
   } catch {
-    return null;
+    return [];
   }
+  const out: ProcessCwd[] = [];
   for (const pid of pids) {
     try {
-      if (inside(readlinkSync(`/proc/${pid}/cwd`), r)) return Number(pid);
+      out.push({ pid: Number(pid), cwd: readlinkSync(`/proc/${pid}/cwd`) });
     } catch {}
   }
-  return null;
+  return out;
 }
 
 /** The newest sign of work in a folder: its own times and, for a worktree, its index, HEAD and last commit. */
-async function lastActivity(r: string, worktree: boolean): Promise<number> {
+export async function lastActivity(r: string, worktree: boolean): Promise<number> {
   let t = 0;
   const bump = (p: string) => {
     try {
@@ -783,7 +795,7 @@ async function cleanNow(projectId: string, opts: CleanOpts): Promise<CleanResult
 export type UsageEntry = {
   path: string;
   label: string;
-  kind: 'project' | 'worktree' | 'artifact' | 'install' | 'tmp' | 'dashboards' | 'release' | 'testbuild';
+  kind: 'project' | 'worktree' | 'artifact' | 'install' | 'tmp' | 'dashboards' | 'release' | 'testbuild' | 'site' | 'cache';
   bytes: number | null;
   computedAt: number | null;
   measuring: boolean;
@@ -844,8 +856,17 @@ export async function projectUsage(project: Row, refresh = false): Promise<{ id:
   for (const { build, bytes } of buildFiles(project.id)) {
     entries.push({ path: join(ARTIFACT_DIR, 'recipe-tests', project.id, build.id), label: `${buildLabel(build)} files`, kind: 'testbuild', bytes, computedAt: now(), measuring: false, testBuildId: build.id });
   }
+  // Hosted sites (sites.ts), per site: their kept versions, trimmed on each publish and at every janitor sweep.
+  for (const s of siteUsage(project.id)) {
+    entries.push({ path: join(SITES_DIR, project.id, s.name), label: `Site ${s.name} (${s.versions} version${s.versions === 1 ? '' : 's'})`, kind: 'site', bytes: s.bytes, computedAt: now(), measuring: false, note: 'last versions kept, older ones removed' });
+  }
+  // The shared compile cache (compilecache.ts): this machine's, measured like any folder, and each host's as last measured there.
+  const cap = `sccache, capped at ${capGb(project.id)} GB, its share of the total`;
+  const local = localCacheRoot(project);
+  if (existsSync(local)) entries.push(entry(local, 'Compile cache on this machine', 'cache', refresh, { note: cap }));
+  for (const c of compileCachesOf(project.id)) entries.push({ path: `${c.host}:${c.path}`, label: `Compile cache on ${c.host}`, kind: 'cache', bytes: c.bytes, computedAt: c.measured_at, measuring: false, note: `${cap}; on ${c.host}'s disk, not this one` });
   // Registered folders inside the project folder are counted in it already.
-  const total = entries.filter((e) => !(e.kind === 'artifact' && inside(e.path, project.path))).reduce((n, e) => n + (e.bytes ?? 0), 0);
+  const total = entries.filter((e) => !(e.kind === 'artifact' && inside(e.path, project.path)) && !(e.kind === 'cache' && e.path !== local)).reduce((n, e) => n + (e.bytes ?? 0), 0);
   return { id: project.id, name: project.name, path: project.path, total, entries };
 }
 
@@ -951,6 +972,7 @@ export async function renderDisk(project: Row, filesystems: { holds: { label: st
     if (e.kind === 'worktree') {
       what = e.stray ? 'a folder in the worktree folder git does not know' : `worktree of ${e.branch ?? '(detached)'}; ${e.clean === false ? 'uncommitted changes' : e.clean ? 'clean' : 'state unknown'}, ${e.merged ? 'merged' : e.merged === false ? 'not merged' : 'merge unknown'}`;
     } else if (e.kind === 'artifact') what = 'registered';
+    else if (e.kind === 'cache') what = `shared compile cache (${e.note}): sccache keeps it under the cap itself`;
     if (e.artifactKind) what += `${what ? '; ' : ''}${e.artifactKind}, ${e.disposable ? 'disposable' : 'kept'}${e.agent ? `, by ${e.agent}` : ''}${e.note ? `: ${e.note}` : ''}`;
     lines.push(`- ${e.path}: ${size(e)}${what ? `. ${what}` : ''}`);
   }

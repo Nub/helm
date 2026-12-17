@@ -58,7 +58,8 @@ if (role !== 'web') {
 console.log(`Helm is running${role === 'all' ? '' : ` (${role})`}`);
 if (role !== 'runner') {
   console.log(`  open        http://${hostname()}.local:${config.port}  (or http://localhost:${config.port})`);
-  console.log(`  passphrase  ${config.token}`);
+  if (config.trustProxySignIn) console.log(`  passphrase  off: sign-in gate${config.trustProxySignIn === '1' ? '' : ` ${config.trustProxySignIn}`} or the local network only`);
+  else console.log(`  passphrase  ${config.token}`);
 }
 console.log(`  data        ${DATA_DIR}`);
 console.log(`  projects    ${config.projectsRoot}`);

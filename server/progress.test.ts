@@ -216,7 +216,7 @@ test('tokens far above the median of finished tasks of the same importance', asy
   const { project, director, task, t0 } = setup();
   for (const n of [100_000, 200_000, 300_000]) {
     const d = tasks.createTask(project.id, { title: `Done ${n}`, state: 'active', origin: 'user' }, USER);
-    tokens(project, d, n);
+    db.run('INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, work_in, work_out) VALUES (?,?,?,?,?,?,0)', project.id, 'ag_test', d.id, n, db.now(), n);
     tasks.setTaskState(d, 'done', USER);
   }
   assert.equal(pg.medianTokens(project.id, 3), 200_000);
@@ -234,7 +234,7 @@ function withMedian() {
     db.run('INSERT INTO token_usage (project_id, agent_id, task_id, tokens, at, work_in, work_out) VALUES (?,?,?,?,?,?,?)', s.project.id, 'ag_test', d.id, 900_000, db.now(), 80_000, 20_000);
     tasks.setTaskState(d, 'done', USER);
   }
-  // One finished before the split, counted in full: left out once three have it.
+  // One finished before the split (only the mixed number): left out.
   const old = tasks.createTask(s.project.id, { title: 'Done before', state: 'active', origin: 'user' }, USER);
   tokens(s.project, old, 5_000_000);
   tasks.setTaskState(old, 'done', USER);

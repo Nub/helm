@@ -90,7 +90,7 @@ export function inDialogue(agentId: string, e: Row): boolean {
   if (e.kind === 'inbound') return e.data?.from?.kind === 'user';
   if (e.kind === 'result') {
     if (!e.data?.ok) return true;
-    // Rewritten shorter at Helm's request (brevity.ts): the rewrite is shown instead.
+    // An older reply Helm had rewritten shorter (before brevity became guidance only): the rewrite is shown instead.
     if (e.data.replaced) return false;
     if (typeof e.data.dialogue === 'boolean') return e.data.dialogue;
     return isDialogueTurn(turnInbound(agentId, e.id));

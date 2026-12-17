@@ -18,11 +18,11 @@ const IPAD_UA = 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1
 
 /** Sizes in CSS pixels; safe areas are what iOS reports in a home-screen web app, portrait. */
 export const DEVICES = {
-  phone: { width: 390, height: 844, dpr: 3, mobile: true, ua: IOS_UA, safe: { top: 47, bottom: 34, left: 0, right: 0 }, kb: 336 }, // iPhone 13/14
+  phone: { width: 390, height: 844, dpr: 3, mobile: true, ua: IOS_UA, safe: { top: 47, bottom: 34, left: 0, right: 0 }, kb: 336, kbLand: 209 }, // iPhone 13/14
   iphone15: { width: 393, height: 852, dpr: 3, mobile: true, ua: IOS_UA, safe: { top: 59, bottom: 34, left: 0, right: 0 }, kb: 336 },
   promax: { width: 430, height: 932, dpr: 3, mobile: true, ua: IOS_UA, safe: { top: 59, bottom: 34, left: 0, right: 0 }, kb: 346 },
   se: { width: 375, height: 667, dpr: 2, mobile: true, ua: IOS_UA, safe: { top: 20, bottom: 0, left: 0, right: 0 }, kb: 260 },
-  ipad: { width: 820, height: 1180, dpr: 2, mobile: true, ua: IPAD_UA, safe: { top: 24, bottom: 20, left: 0, right: 0 }, kb: 400 },
+  ipad: { width: 820, height: 1180, dpr: 2, mobile: true, ua: IPAD_UA, safe: { top: 24, bottom: 20, left: 0, right: 0 }, kb: 400, kbLand: 460 },
   desktop: { width: 1280, height: 900, dpr: 1, mobile: false },
   laptop: { width: 1024, height: 768, dpr: 1, mobile: false },
 };
@@ -207,6 +207,7 @@ async function newPage(browser, opts = {}) {
     return c;
   };
   const touch = (type, pts) => s('Input.dispatchTouchEvent', { type, touchPoints: pts });
+  let landscape = false;
 
   const page = {
     device: d, sessionId, errors, safeAreas, send: s, eval: evaluate,
@@ -239,7 +240,9 @@ async function newPage(browser, opts = {}) {
         const sz = m.cssContentSize ?? m.contentSize;
         params = { ...params, captureBeyondViewport: true, clip: { x: 0, y: 0, width: d.width, height: Math.ceil(sz.height), scale: 1 } };
       }
+      const drawn = kb && !full && (await evaluate(drawKeyboard, true));
       const { data } = await s('Page.captureScreenshot', params);
+      if (drawn) await evaluate(drawKeyboard, false);
       writeFileSync(path, Buffer.from(data, 'base64'));
       return path;
     },
@@ -273,17 +276,47 @@ async function newPage(browser, opts = {}) {
     },
     /**
      * Focus a field with a tap, raise the simulated keyboard (visualViewport shrinks by height, the layout viewport
-     * stays), scroll the field above it as iOS does, and report what is visible.
+     * stays), bring the field above it as iOS does (scroll the page, else pan the visual viewport: offsetTop), and
+     * report what is visible. A shot taken while it is up draws the keyboard and marks what a pan put above the screen.
      */
-    async keyboard(sel, height = d.kb ?? 336) {
+    async keyboard(sel, height = landscape ? d.kbLand ?? 200 : d.kb ?? 336) {
       if (!kb) throw new Error('Open the page with keyboard: true to simulate the iOS keyboard');
       await page.tap(sel);
       await sleep(300);
       await evaluate((h) => window.__kb(h), height);
       await sleep(400);
-      return evaluate(keyboardReport, height);
+      return evaluate(keyboardReport, true);
     },
-    async hideKeyboard() { await evaluate(() => { window.__kb(0); document.activeElement?.blur(); }); await sleep(300); },
+    /** Pan the visual viewport to px (iOS pans when it cannot scroll the page): offsetTop changes, scroll fires. */
+    async pan(px) { await evaluate((y) => window.__kb(undefined, y), px); await sleep(300); return evaluate(keyboardReport, false); },
+    /** What is visible now, as keyboard() reports it, without moving anything. */
+    kbReport: () => evaluate(keyboardReport, false),
+    async hideKeyboard() { await evaluate(() => { window.__kb(0, 0); document.activeElement?.blur(); }); await sleep(300); },
+    /** Turn the device: width and height swap; a raised keyboard takes its height for the new orientation. */
+    async rotate() {
+      landscape = !landscape;
+      const [w, h] = landscape ? [d.height, d.width] : [d.width, d.height];
+      await s('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: d.dpr, mobile: d.mobile, screenWidth: w, screenHeight: h, screenOrientation: landscape ? { type: 'landscapePrimary', angle: 90 } : { type: 'portraitPrimary', angle: 0 } });
+      if (kb) await evaluate((k) => window.__kbh && window.__kb(k, 0), landscape ? d.kbLand ?? 200 : d.kb ?? 336);
+      await sleep(500);
+    },
+    /** Slow the CPU by this factor (4 is a mid-range phone, as Lighthouse uses); 1 turns it off. */
+    async throttle(rate) { await s('Emulation.setCPUThrottlingRate', { rate }); },
+    /**
+     * Time an interaction. Arms a probe in the page, runs input() (taps, drags, typing), and resolves to
+     * { feedback, settled, how } in ms from the first touch/pointer event: feedback is the first frame in which the DOM
+     * changed, the page scrolled, or the touched control's look changed (how 'dom' or 'pressed'); settled is the first
+     * frame in which settled() (run in the page: its source is sent, so no closures) is true. Either is null if it did
+     * not happen within timeout ms.
+     */
+    async timed(input, settled, { timeout = 8000 } = {}) {
+      await evaluate(armProbe, settled ? String(settled) : null, timeout);
+      await input();
+      const end = Date.now() + timeout + 1000;
+      let r = null;
+      while (Date.now() < end && !(r = await evaluate(() => (window.__probe?.done ? window.__probe.result : null)))) await sleep(50);
+      return r ?? (await evaluate(() => window.__probe.result));
+    },
     /** Layout problems a phone shows: horizontal overflow, inputs under 16 px (iOS zooms), small tap targets, fixed layers. */
     audit: () => evaluate(audit),
     /** Bring this tab to the front: the others become hidden (visibilitychange), this one visible and focused. */
@@ -299,38 +332,79 @@ async function newPage(browser, opts = {}) {
   return page;
 }
 
-/** Runs in the page before its scripts: a visualViewport whose height shrinks like the iOS keyboard's. */
+/**
+ * Runs in the page before its scripts: a visualViewport whose height shrinks like the iOS keyboard's, and whose
+ * offsetTop can be panned as iOS pans it to bring a field above the keyboard when the page itself cannot scroll.
+ * Chromium does not move the picture for a pan: shots mark the part above the visible band instead (drawKeyboard).
+ */
 function fakeKeyboard() {
   const real = window.visualViewport;
   if (!real) return;
   const et = new EventTarget();
   let kbh = 0;
+  let pan = 0;
   const fake = {
     get height() { return real.height - kbh; }, get width() { return real.width; },
-    get offsetTop() { return real.offsetTop; }, get offsetLeft() { return real.offsetLeft; },
-    get pageTop() { return real.pageTop; }, get pageLeft() { return real.pageLeft; }, get scale() { return real.scale; },
+    get offsetTop() { return real.offsetTop + pan; }, get offsetLeft() { return real.offsetLeft; },
+    get pageTop() { return real.pageTop + pan; }, get pageLeft() { return real.pageLeft; }, get scale() { return real.scale; },
     addEventListener: (...a) => et.addEventListener(...a), removeEventListener: (...a) => et.removeEventListener(...a),
     dispatchEvent: (e) => et.dispatchEvent(e),
   };
   real.addEventListener('resize', () => et.dispatchEvent(new Event('resize')));
   real.addEventListener('scroll', () => et.dispatchEvent(new Event('scroll')));
   Object.defineProperty(window, 'visualViewport', { get: () => fake });
-  window.__kb = (h) => { kbh = h; et.dispatchEvent(new Event('resize')); };
+  // h: the keyboard's height, p: the pan (either undefined keeps it). A pan never exceeds the keyboard.
+  window.__kb = (h, p) => {
+    if (h !== undefined) kbh = h;
+    if (p !== undefined) pan = p;
+    pan = Math.max(0, Math.min(pan, kbh));
+    window.__kbh = kbh;
+    et.dispatchEvent(new Event('resize'));
+    et.dispatchEvent(new Event('scroll'));
+  };
 }
 
-function keyboardReport(h) {
+/** While the simulated keyboard is up: draw it over the band it covers and mark what a pan put above the screen. */
+function drawKeyboard(on) {
+  document.getElementById('__huc_kb')?.remove();
+  const vv = window.visualViewport;
+  if (!on || !window.__kbh) return false;
+  const top = vv.offsetTop;
+  const end = top + vv.height;
+  const el = document.createElement('div');
+  el.id = '__huc_kb';
+  el.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;font:600 15px system-ui;';
+  el.innerHTML =
+    (top > 0 ? `<div style="position:absolute;left:0;right:0;top:0;height:${top}px;background:repeating-linear-gradient(45deg,rgba(255,80,80,.55) 0 8px,rgba(0,0,0,.55) 8px 16px);color:#fff;display:flex;align-items:center;justify-content:center">above the screen (iOS panned ${Math.round(top)} px)</div>` : '') +
+    `<div style="position:absolute;left:0;right:0;top:${end}px;bottom:0;background:#3a3a3c;color:#ddd;display:flex;justify-content:center;padding-top:16px;border-top:1px solid #555">keyboard</div>`;
+  document.documentElement.appendChild(el);
+  return true;
+}
+
+/**
+ * What is visible with the keyboard up, in the band [offsetTop, offsetTop + height]. raise (keyboard() only): first
+ * bring the focused field into the band as iOS does: scroll the page, and where that cannot, pan the visual viewport.
+ */
+function keyboardReport(raise) {
   const el = document.activeElement;
-  const band = innerHeight - h;
+  const vv = window.visualViewport;
   let r = el.getBoundingClientRect();
-  if (r.bottom > band - 8) scrollBy(0, r.bottom - band + 16);
-  r = el.getBoundingClientRect();
+  if (raise && r.bottom > vv.offsetTop + vv.height - 8) {
+    scrollBy(0, r.bottom - (vv.offsetTop + vv.height) + 16);
+    r = el.getBoundingClientRect();
+    const need = r.bottom - (vv.offsetTop + vv.height) + 16;
+    if (need > 0) window.__kb(undefined, vv.offsetTop + need);
+    r = el.getBoundingClientRect();
+  }
+  const band = [Math.round(vv.offsetTop), Math.round(vv.offsetTop + vv.height)];
+  const inBand = (b) => b.top >= band[0] - 0.5 && b.bottom <= band[1] + 0.5;
   const form = el.closest('form') || el.parentElement;
   const send = [...(form?.querySelectorAll('button') ?? [])].pop();
   const sr = send?.getBoundingClientRect();
   const at = (x, y) => { const e = document.elementFromPoint(x, y); return e ? `${e.tagName.toLowerCase()}.${[...e.classList].join('.')}` : null; };
   return {
-    visibleBand: [0, band], scrollY, field: [Math.round(r.top), Math.round(r.bottom)], fieldVisible: r.bottom <= band && r.top >= 0,
-    fieldFontPx: parseFloat(getComputedStyle(el).fontSize), sendButton: sr ? { top: Math.round(sr.top), bottom: Math.round(sr.bottom), visible: sr.bottom <= band, label: send.textContent.trim() || send.getAttribute('aria-label') } : null,
+    visibleBand: band, pan: band[0], scrollY, field: [Math.round(r.top), Math.round(r.bottom)], fieldVisible: inBand(r),
+    fieldFontPx: parseFloat(getComputedStyle(el).fontSize), sendButton: sr ? { top: Math.round(sr.top), bottom: Math.round(sr.bottom), visible: inBand(sr), label: send.textContent.trim() || send.getAttribute('aria-label') } : null,
     coveredBy: at(r.left + 10, (r.top + r.bottom) / 2), active: `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}`,
   };
 }
@@ -415,4 +489,55 @@ function audit() {
   out.fixedLayers = [...document.querySelectorAll('body *')].filter((el) => { const p = getComputedStyle(el).position; return (p === 'fixed' || p === 'sticky') && vis(el); })
     .map((el) => { const r = el.getBoundingClientRect(); return `${getComputedStyle(el).position} ${tag(el)} y=${Math.round(r.top)}..${Math.round(r.bottom)}`; });
   return out;
+}
+
+/** In the page: watch for the first frame of visible feedback after a touch, and for settled(). See page.timed(). */
+function armProbe(settledSrc, timeout) {
+  const settled = settledSrc ? new Function(`return (${settledSrc})()`) : null;
+  const P = (window.__probe = { done: false, result: { feedback: null, settled: null, how: null } });
+  let t0 = null;
+  let target = null;
+  let base = '';
+  let changed = false;
+  const look = (el) => {
+    const c = getComputedStyle(el);
+    return [c.backgroundColor, c.color, c.transform, c.scale, c.opacity, c.boxShadow, c.filter, c.borderColor].join('|');
+  };
+  const start = (e) => {
+    if (t0 !== null) return;
+    t0 = performance.now();
+    const el = e.target instanceof Element ? e.target : null;
+    target = el?.closest('button, a, [role=button], [role=tab], summary, label') ?? el;
+    base = target ? look(target) : '';
+  };
+  const evs = ['touchstart', 'pointerdown', 'mousedown'];
+  for (const ev of evs) addEventListener(ev, start, true);
+  const touched = () => t0 !== null && (changed = true);
+  const mo = new MutationObserver(touched);
+  mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+  addEventListener('scroll', touched, true);
+  const finish = () => {
+    mo.disconnect();
+    for (const ev of evs) removeEventListener(ev, start, true);
+    removeEventListener('scroll', touched, true);
+    P.done = true;
+  };
+  const frame = () => {
+    const now = performance.now();
+    if (t0 !== null) {
+      const r = P.result;
+      if (r.feedback === null) {
+        if (changed) Object.assign(r, { feedback: Math.round(now - t0), how: 'dom' });
+        else if (target?.isConnected && look(target) !== base) Object.assign(r, { feedback: Math.round(now - t0), how: 'pressed' });
+      }
+      if (r.settled === null && settled) {
+        try {
+          if (settled()) r.settled = Math.round(now - t0);
+        } catch { /* not there yet */ }
+      }
+      if ((r.feedback !== null && (r.settled !== null || !settled)) || now - t0 > timeout) return finish();
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
 }

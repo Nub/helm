@@ -52,9 +52,9 @@ test('between turns, work in hand keeps an agent Working with the reason; nothin
   assert.equal(busyReason(row()), 'Waiting on 2 subagents');
   db.run("UPDATE agents SET status = 'done' WHERE id IN ('ag_sub1', 'ag_sub2')");
 
-  // A review it asked for.
-  db.run("INSERT INTO consults (id, project_id, asker_id, manager_id, kind, question, created_at) VALUES ('cs1', ?, ?, ?, 'review', 'Look', ?)", pid, builder.id, director.id, db.now());
-  assert.equal(busyReason(row()), 'Waiting on a review');
+  // A question it asked.
+  db.run("INSERT INTO consults (id, project_id, asker_id, manager_id, kind, question, created_at) VALUES ('cs1', ?, ?, ?, 'question', 'Which?', ?)", pid, builder.id, director.id, db.now());
+  assert.equal(busyReason(row()), 'Waiting on an answer from its manager');
   db.run("UPDATE consults SET status = 'answered' WHERE id = 'cs1'");
 
   // An Active task it drives.

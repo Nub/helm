@@ -34,6 +34,10 @@ try {
   assert.ok(statSync(rows[0].file).size > 10_000, 'the screenshot has content');
   assert.equal(rows[0].audit.viewport[0], 390, 'phone width is 390 px');
   console.log('ok   phone screenshot of the project, no page errors');
+
+  const idle = JSON.parse(node('idle.mjs', ['--name', name, '--routes', '#/p/{project}/spec', '--secs', '2', '--settle', '1500']).trim());
+  assert.ok(typeof idle.framesPerSec === 'number' && Array.isArray(idle.animations), 'idle.mjs reports frames and animations');
+  console.log(`ok   idle cost measured (${idle.framesPerSec} frames/s)`);
 } finally {
   node('scratch.mjs', ['stop', '--name', name, '--purge']);
   rmSync(out, { recursive: true, force: true });

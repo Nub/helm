@@ -45,7 +45,7 @@ test('task_post conclude shows Conclude; tapping it closes the discussion with t
   const { director, call, d } = setup();
   const plain = await call('task_post', { task: d.id, message: 'One thought.' });
   assert.ok(!plain.error);
-  const res = await call('task_post', { task: d.id, message: 'Conclusion: exports are CSV, one per day.', conclude: true });
+  const res = await call('task_post', { task: d.id, message: 'Conclusion: exports are CSV, one per day.', conclude: true, spec_already: 'The exports entry already says CSV daily.' });
   assert.ok(!res.error, res.text);
   assert.match(res.text, /Conclude button/);
   const line = tasks.taskTimeline(d.id).filter((i) => i.type === 'message');
@@ -110,7 +110,7 @@ test('Make a task closes the discussion with the proposed conclusion (else its s
   const { director, call, d } = setup();
   const post = (id: string, body = {}) => app.inject({ method: 'POST', url: `/api/tasks/${id}/make-task`, headers: { cookie }, payload: body });
   // A proposed conclusion: used as the conclusion.
-  await call('task_post', { task: d.id, message: 'Conclusion: exports are CSV, one per day.', conclude: true });
+  await call('task_post', { task: d.id, message: 'Conclusion: exports are CSV, one per day.', conclude: true, spec_already: 'The exports entry already says CSV daily.' });
   const before = inbound(director.id).length;
   const r = await post(d.id);
   assert.equal(r.statusCode, 200, r.body);
@@ -135,7 +135,7 @@ test('Make a task closes the discussion with the proposed conclusion (else its s
 
 test('Make a task on a proposed conclusion\'s post does what Conclude did: closes with that text and wakes the director', async () => {
   const { director, call, d } = setup();
-  await call('task_post', { task: d.id, message: 'Conclusion: exports are CSV, one per day.', conclude: true });
+  await call('task_post', { task: d.id, message: 'Conclusion: exports are CSV, one per day.', conclude: true, spec_already: 'The exports entry already says CSV daily.' });
   await call('task_post', { task: d.id, message: 'Something else.' });
   const mid = tasks.taskTimeline(d.id).find((i) => i.type === 'message' && i.conclude)!.conclude.message;
   const before = inbound(director.id).length;
@@ -147,19 +147,46 @@ test('Make a task on a proposed conclusion\'s post does what Conclude did: close
   assert.equal((await app.inject({ method: 'POST', url: `/api/tasks/${other.id}/make-task`, headers: { cookie }, payload: { message: 999999 } })).statusCode, 400);
 });
 
-test('Interject with no message on a running task just stops it: the task pauses and the director is told', async () => {
+test('An interjection or a chat message never pauses a running task; only the Pause toggle does, and a pause shows with Resume', async () => {
   const { director, d } = setup();
   const t = tasks.createTask(d.project_id, { title: 'Running', state: 'active', origin: 'user' }, USER);
   const before = inbound(director.id).length;
-  const r = await app.inject({ method: 'POST', url: `/api/tasks/${t.id}/message`, headers: { cookie }, payload: { text: '', interject: true } });
+  const send = (payload: object) => app.inject({ method: 'POST', url: `/api/tasks/${t.id}/message`, headers: { cookie }, payload });
+  // Interject with a message: the director gets it as an interjection, and the task stays Active.
+  const r = await send({ text: 'Use CSV instead.', interject: true });
   assert.equal(r.statusCode, 200, r.body);
-  assert.deepEqual(r.json(), { ok: true, interject: true, paused: true });
-  assert.equal(tasks.getTask(t.id)!.state, 'paused');
-  assert.match(inbound(director.id).slice(before).join('\n'), /interrupted/);
-  // An empty Send (not Interject) is still refused; with a message, Interject pauses and carries it.
-  const t2 = tasks.createTask(d.project_id, { title: 'Running 2', state: 'active', origin: 'user' }, USER);
-  assert.equal((await app.inject({ method: 'POST', url: `/api/tasks/${t2.id}/message`, headers: { cookie }, payload: { text: '' } })).statusCode, 400);
-  const r2 = await app.inject({ method: 'POST', url: `/api/tasks/${t2.id}/message`, headers: { cookie }, payload: { text: 'Use CSV instead.', interject: true } });
+  assert.deepEqual(r.json(), { ok: true, interject: true, paused: false });
+  assert.equal(tasks.getTask(t.id)!.state, 'active');
+  assert.match(inbound(director.id).slice(before).join('\n'), /interjection="true"/);
+  assert.doesNotMatch(inbound(director.id).slice(before).join('\n'), /paused="true"/);
+  // A plain message (the chat bar or the History's Send) leaves it Active too; empty ones, Interject included, are refused.
+  assert.equal((await send({ text: 'How is it going?' })).statusCode, 200);
+  assert.equal((await send({ text: '' })).statusCode, 400);
+  assert.equal((await send({ text: '', interject: true })).statusCode, 400);
+  assert.equal(tasks.getTask(t.id)!.state, 'active');
+  assert.equal(tasks.taskView(tasks.getTask(t.id)!).pause, null);
+  // The user's explicit Pause toggle pauses; the pause is a thread line with who and why, which the page shows with Resume.
+  const r2 = await send({ text: 'Hold on.', interject: true, pause: true });
   assert.deepEqual(r2.json(), { ok: true, interject: true, paused: true });
-  assert.equal(tasks.getTask(t2.id)!.state, 'paused');
+  const paused = tasks.taskView(tasks.getTask(t.id)!);
+  assert.equal(paused.state, 'paused');
+  assert.match(paused.pause.text, /^You moved it from Active to Paused: /);
+  assert.ok(tasks.taskTimeline(t.id).some((i) => i.key === paused.pause.key && i.type === 'state'));
+  // Resume makes it Active again and the pause line loses its Resume.
+  const r3 = await app.inject({ method: 'POST', url: `/api/tasks/${t.id}/resume`, headers: { cookie }, payload: {} });
+  assert.equal(r3.statusCode, 200, r3.body);
+  assert.equal(tasks.getTask(t.id)!.state, 'active');
+  assert.equal(tasks.taskView(tasks.getTask(t.id)!).pause, null);
+});
+
+test('the director prompt talks ideas and designs through before planning them', () => {
+  const s = structure.defaultStructure();
+  const root = s.roles.find((r: any) => r.id === s.root)!;
+  assert.ok(root.prompt.includes('- When the user brings an idea, a feature or a design (a game mechanic, a new system, a change to how something works), talk it through with them before planning it.'));
+  assert.ok(root.prompt.includes('Where you think another way is better, say so plainly with your reasons and push back rather than accept. Plan once the shape is agreed; the decision is theirs. Only obvious, small work (a fix, a tweak, a clear extension of agreed work) goes straight to a task. Do this as a partner in conversation, not as a procedure: never announce it or run through a checklist.'));
+  const project = { id: 'p', name: 'p', path: '/tmp', phase: 'Build', autonomy: 'auto' } as any;
+  const agent = { id: 'a', role_id: s.root, project_id: 'p' } as any;
+  const prompt = structure.buildSystemPrompt(project, s, root, agent, undefined);
+  assert.ok(prompt.includes('Only a small, obvious ask in the main conversation may become a task at once; an idea that needs design starts as a discussion.'));
+  assert.ok(!prompt.includes('A small ask in the main conversation may become a task at once.'));
 });

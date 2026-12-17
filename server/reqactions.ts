@@ -1,5 +1,6 @@
 import type { Row } from './db.ts';
 import { getTask, isDiscussion } from './tasks.ts';
+import { approveDeep } from './workrules.ts';
 import { taskAction } from './taskactions.ts';
 import { restartAgents, startLiveUpdate } from './liveupdate.ts';
 import { installItem } from './toolbox.ts';
@@ -25,6 +26,8 @@ export const REQUEST_ACTIONS = {
   spec_create: { label: 'Build a Spec', task: false },
   // A Toolbox proposal's Install (toolbox.ts fileProposalRequest): for every project, as the System › Tools button does.
   install_tool: { label: 'Install', task: false },
+  // A director's `tier: deep` is only a proposal (workrules.ts proposeDeep): the user's Approve sets Deep on the task.
+  deep_tier: { label: 'Approve', task: false },
 } as const;
 export type RequestActionKind = keyof typeof REQUEST_ACTIONS;
 export const REQUEST_ACTION_KINDS = Object.keys(REQUEST_ACTIONS) as RequestActionKind[];
@@ -53,6 +56,7 @@ export function checkAction(a: { kind: string; release?: string }, projectId: st
     return { act: { kind: 'publish_release', target: r.id } };
   }
   if (a.kind === 'spec_create') return director ? { act: { kind: 'spec_create', target: projectId } } : { error: 'Only the director attaches spec_create.' };
+  if (a.kind === 'deep_tier') return { error: 'Only Helm files deep_tier: a director passes tier deep with deep_reason.' };
   if (!spec.task) return director ? { act: { kind: a.kind as RequestActionKind } } : { error: `Only the director attaches ${a.kind}: ask your manager (ask_manager) to file it.` };
   const task = taskId ? getTask(taskId) : undefined;
   if (!task || task.project_id !== projectId) return { error: `action ${a.kind} acts on the task the request is about: pass task (a task, not a discussion).` };
@@ -60,11 +64,12 @@ export function checkAction(a: { kind: string; release?: string }, projectId: st
 }
 
 /** Do it, as the user who tapped it. Returns what happened in a few words, or why it could not be done. */
-export async function performAction(a: RequestAction): Promise<{ done: string } | { error: string }> {
+/** `requestId`: the request whose answer this is; it is settled by that answer, not by the task's state change. */
+export async function performAction(a: RequestAction, requestId?: string): Promise<{ done: string } | { error: string }> {
   if (REQUEST_ACTIONS[a.kind]?.task) {
     const task = a.target ? getTask(a.target) : undefined;
     if (!task) return { error: 'That task no longer exists.' };
-    const res = await taskAction(task, TASK_ACTION[a.kind]);
+    const res = await taskAction(task, TASK_ACTION[a.kind], false, requestId);
     if (res.error) return { error: res.needsConfirm ? `${res.error.split('.')[0]}: start it from the task.` : res.error };
     return { done: { approve_task: 'Approved', start_task: 'Started', resume_task: 'Resumed' }[a.kind as string]! };
   }
@@ -88,6 +93,10 @@ export async function performAction(a: RequestAction): Promise<{ done: string } 
   if (a.kind === 'install_tool') {
     const error = installItem(a.target ?? '', { scope: 'all' });
     return error ? { error } : { done: 'Installing' };
+  }
+  if (a.kind === 'deep_tier') {
+    const error = approveDeep(a.target ?? '');
+    return error ? { error } : { done: 'Running on Deep' };
   }
   if (a.kind === 'restart_agents') {
     const error = await restartAgents();

@@ -300,7 +300,7 @@ export function AttachmentList({ items, onRemove, className = '', compactFeedbac
       {others.map((a) =>
         a.kind === 'video' ? (
           <figure key={a.id} className="att-media">
-            <video src={a.url} controls preload="metadata" playsInline />
+            <video src={a.url} controls loop preload="metadata" playsInline />
             <figcaption>
               <span className="one-line">{a.name}</span>
               <span className="muted">{sizeLabel(a.size)}</span>

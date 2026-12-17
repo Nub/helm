@@ -1,4 +1,5 @@
 import { all, get, newId, now, run, tx } from './db.ts';
+import { rehomeRequests } from './reqstate.ts';
 import type { Row } from './db.ts';
 import { touchProject } from './store.ts';
 import { addTaskMessage, findTask, getTask, moveTask, taskRef } from './tasks.ts';
@@ -9,6 +10,7 @@ import { namedPaths } from './affects.ts';
 import { relatedItems } from './rankedsearch.ts';
 import { searchIndexReady } from './searchindex.ts';
 import { mergeParts } from './taskparts.ts';
+import { cosine, itemVectors } from './vecsearch.ts';
 
 /**
  * Tasks that are the same work, made one; the waiting queue looked over for such pairs; and Consolidate tasks on the
@@ -19,7 +21,7 @@ import { mergeParts } from './taskparts.ts';
  *   closed (state dropped, merged_into set: shown as "Merged into …", and a link to one opens the kept task), and their
  *   history shows in the kept task's as a collapsed "Merged from …" part (tasks.ts taskDetail origins).
  * - Queue review: pairs of not-running tasks that look like the same or adjoining work (shared Spec entry, named files,
- *   strong search match), told to the director in one note at most once a day and only when the set changed; pairs it
+ *   close in meaning, or a strong search match before they are embedded), told to the director in one note at most once a day and only when the set changed; pairs it
  *   kept apart (keep_apart) are not raised again.
  * - Consolidations: the director's proposals in a "Consolidate tasks" discussion (merge, back to back, wait for), each
  *   a card the user applies or declines; applying does it. The discussion settles with what was done.
@@ -69,7 +71,7 @@ export function mergeTasks(projectId: string, intoRef: string, fromRefs: string[
       if (f.doc_id && !into.doc_id) run('UPDATE tasks SET doc_id = ? WHERE id = ?', f.doc_id, into.id);
       const reports = run('UPDATE reports SET task_id = ?, updated_at = ? WHERE task_id = ?', into.id, now(), f.id).changes;
       const files = run("UPDATE attachments SET owner_id = ? WHERE owner_kind = 'task' AND owner_id = ?", into.id, f.id).changes;
-      const requests = run("UPDATE inbox SET task_id = ? WHERE task_id = ? AND status IN ('open', 'held', 'director', 'check')", into.id, f.id).changes;
+      const requests = rehomeRequests(f.id, into.id);
       // What it waited for, the kept task now waits for; what waited for it waits for the kept task.
       for (const w of all('SELECT waits_for FROM task_waits WHERE task_id = ?', f.id)) {
         if (w.waits_for !== into.id) run('INSERT OR IGNORE INTO task_waits (task_id, waits_for, created_at) VALUES (?, ?, ?)', into.id, w.waits_for, now());
@@ -111,6 +113,8 @@ export function mergeTarget(t: Row): Row {
 
 export const REVIEW_EVERY_MS = 24 * 3600_000;
 const SEARCH_MIN = 0.45;
+/** Least similarity of two tasks' own vectors (embed.ts) to be raised as the same or adjoining work. */
+export const PAIR_SIM = 0.72;
 const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
 
 export type Pair = { a: Row; b: Row; why: string };
@@ -137,9 +141,21 @@ export function queuePairs(projectId: string): Pair[] {
       if (file) add(a, b, `both name ${file}`);
     }
   }
+  // By meaning, from the same vectors as search: tasks worded differently about one thing.
+  const vecs = itemVectors('task', tasks.map((t) => String(t.id)));
+  for (let i = 0; i < tasks.length; i++) {
+    const a = vecs.get(tasks[i].id);
+    if (!a) continue;
+    for (let j = i + 1; j < tasks.length; j++) {
+      const b = vecs.get(tasks[j].id);
+      if (b && cosine(a, b) >= PAIR_SIM) add(tasks[i], tasks[j], 'close in meaning');
+    }
+  }
+  // By words, for tasks not embedded yet.
   if (searchIndexReady()) {
     const byId = new Map(tasks.map((t) => [t.id, t]));
     for (const t of tasks) {
+      if (vecs.has(t.id)) continue;
       const hits = relatedItems(projectId, `${t.title}\n${t.description ?? ''}`, { kinds: ['task'], limit: 20 }) ?? [];
       const own = hits.find((h) => h.item === t.id)?.score ?? 0;
       for (const h of hits) {

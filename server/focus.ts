@@ -8,6 +8,8 @@ import { floorOf, resetInfo, sinceSql } from './telemetryreset.ts';
 import { subagentLimit } from './subagentprompt.ts';
 import { rootAgent, sendToAgent } from './agents.ts';
 import { userZone } from './clock.ts';
+import { askAccuracy, askText, wakeCost, wakeText } from './wakecost.ts';
+import type { AskAccuracy, Wake } from './wakecost.ts';
 
 /**
  * Focus (the top of the Telemetry page, get_telemetry, a weekly note to each director): where time to ship goes beyond
@@ -111,6 +113,9 @@ export type Focus = {
   lines: FocusLine[];
   /** Time to ship per week split into work and each wait, in hours. */
   weeks: { labels: string[]; work: number[]; queued: number[]; waitingYou: number[]; review: number[] };
+  /** Director turns and tokens by what woke them (wakecost.ts), and how often the "user must act" note was right. */
+  wake: Wake;
+  asks: AskAccuracy;
 };
 
 // ---------- what a request asked for ----------
@@ -378,6 +383,8 @@ export function focusView(f: Pick<Filter, 'project' | 'allTime'>, at = now(), tz
     gapMs: cur.shipMs - cur.workMs,
     lines,
     weeks,
+    wake: wakeCost(filter, p.curStart, p.end, p.prevStart),
+    asks: askAccuracy(filter, p.curStart, p.end),
   };
 }
 
@@ -403,10 +410,13 @@ const lineText = (l: FocusLine) =>
 export function focusText(projectId: string, at = now()): string {
   const v = focusView({ project: projectId }, at);
   const live = v.lines.filter((l) => l.ms > 0);
-  if (!v.tasks || !live.length) return 'Focus (last 7 days): nothing shipped with known times, or nothing lost.';
+  const extra = [wakeText(v.wake), askText(v.asks)];
+  if (!v.tasks || !live.length) return ['Focus (last 7 days): nothing shipped with known times, or nothing lost.', ...extra].join('\n\n');
   return [
     `Focus, last 7 days (${v.tasks} task(s) shipped; time to ship ${hoursText(v.shipMs)}, work ${hoursText(v.workMs)}, beyond the work ${hoursText(v.gapMs)}). Ranked by hours lost; rework, command waits and model time are inside work time, empty slots beside it:`,
     ...live.map((l, i) => `${i + 1}. ${lineText(l)}`),
+    '',
+    ...extra,
   ].join('\n');
 }
 

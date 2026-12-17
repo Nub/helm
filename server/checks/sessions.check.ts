@@ -66,11 +66,11 @@ await check('idle period ends it at the last activity, not when the timer ran', 
   assert.equal(get('SELECT ended_reason FROM sessions ORDER BY started_at DESC')!.ended_reason, 'idle');
 });
 
-await check('a two-action session with nothing queued asks for a summary', () => {
-  assert.equal(notes.length, 1);
-  assert.match(notes[0], /summarize_session/);
-  assert.match(notes[0], /nothing to start/);
-  notes.length = 0;
+await check('a session ending wakes nobody: Helm writes its record', () => {
+  assert.equal(notes.length, 0);
+  const s = get('SELECT * FROM sessions ORDER BY started_at DESC')!;
+  assert.equal(s.summary_by, 'auto');
+  assert.ok(s.summary);
 });
 
 await check('the owner coming back after an empty away period costs no turn', () => {
@@ -82,15 +82,12 @@ await check('the owner coming back after an empty away period costs no turn', ()
   assert.match(latest.away_summary, /Quiet/);
 });
 
-await check('stepping away ends the session at once; a single-action session with queued work only says to carry on', () => {
+await check('stepping away ends the session at once and wakes nobody, even with queued work', () => {
   const t = T.createTask(pid, { title: 'Queued thing', state: 'scheduled', origin: 'user' }, T.USER);
   assert.ok(S.stepAway(pid));
   assert.equal(S.presence(pid).state, 'away');
   assert.equal(get('SELECT ended_reason FROM sessions ORDER BY started_at DESC')!.ended_reason, 'stepped_away');
-  assert.equal(notes.length, 1);
-  assert.doesNotMatch(notes[0], /summarize_session/);
-  assert.match(notes[0], /1 scheduled/);
-  notes.length = 0;
+  assert.equal(notes.length, 0);
   assert.equal(S.stepAway(pid), false, 'nothing open to end');
   run('DELETE FROM tasks WHERE id = ?', t.id);
 });
@@ -117,14 +114,12 @@ await check('task timing excludes paused stretches; done shows time taken', () =
   assert.match(T.timingText(done), /took 37 min/);
 });
 
-await check('the away period attributes what the director did alone; coming back asks for its summary', () => {
+await check('the away period attributes what the director did alone; coming back stores Helm\'s record and wakes nobody', () => {
   const awayStart = S.presence(pid).since!;
   run("INSERT INTO previews (id, project_id, kind, title, created_at) VALUES ('pv_x', ?, 'text', 'A shot', ?)", pid, now());
   advanceClock(30 * MIN);
   S.recordOwnerActivity(pid);
-  assert.equal(notes.length, 1);
-  assert.match(notes[0], /The user is back/);
-  notes.length = 0;
+  assert.equal(notes.length, 0);
   const away = sessions().find((p) => p.kind === 'away' && p.start === awayStart + 0)!;
   assert.ok(away, 'away period listed');
   const detail = S.getPeriod(pid, away.id)!.detail;
@@ -133,20 +128,22 @@ await check('the away period attributes what the director did alone; coming back
   assert.equal(detail.tasks_started.length, 1);
   assert.equal(detail.previews.length, 1);
   assert.equal(detail.owner.length, 0, 'the owner did nothing while away');
+  assert.equal(away.summary_by, 'helm');
+  assert.match(away.summary, /Finished: \[\[task_/);
 });
 
 await check('summaries from the director land on the right record', () => {
   assert.match(S.writeSummary(pid, 'away', 'Finished Timed alone.'), /Saved/);
   const open = get('SELECT * FROM sessions WHERE ended_at IS NULL')!;
-  assert.equal(open.away_summary, 'Finished Timed alone.');
+  assert.match(open.away_summary, /^- Finished: \[\[task_[^\n]*\n\nFinished Timed alone\.$/);
   assert.equal(open.away_summary_by, 'director');
   assert.match(S.writeSummary(pid, 'session', 'Set up the queue.'), /Saved/);
   const last = get('SELECT * FROM sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC')!;
-  assert.equal(last.summary, 'Set up the queue.');
+  assert.match(last.summary, /\n\nSet up the queue\.$/);
   const listed = sessions();
   assert.equal(listed[0].kind, 'session');
   assert.equal(listed[1].kind, 'away');
-  assert.equal(listed[1].summary, 'Finished Timed alone.');
+  assert.match(listed[1].summary, /Finished Timed alone\.$/);
 });
 
 await check('restart: an open session past its idle period closes at boot; a recent one stays open', () => {
@@ -203,7 +200,7 @@ await check('while away, create_task is limited to found-while-away work with a 
   notes.length = 0;
 });
 
-await check('nudges only while away, only with work and nobody working, and back off', () => {
+await check('nudges only while away, only with work and nobody working, and only when something changed', () => {
   S.stepAway(pid);
   notes.length = 0;
   // Stall reminders share the timer; count only the nudges here.
@@ -222,13 +219,13 @@ await check('nudges only while away, only with work and nobody working, and back
     advanceClock(S.AWAY_NUDGE_MS + MIN);
     S.sessionTick();
   }
-  assert.equal(nudges().length, 3, 'stops after three nudges that changed nothing');
+  assert.equal(nudges().length, 1, 'no second nudge while nothing changed');
   // Something moves: nudging may resume.
   const t = get("SELECT * FROM tasks WHERE project_id = ? AND state = 'scheduled' LIMIT 1", pid)!;
   T.setTaskState(t, 'active', { author: 'director', name: 'Director' });
   advanceClock(S.AWAY_NUDGE_MS + MIN);
   S.sessionTick();
-  assert.equal(nudges().length, 4);
+  assert.equal(nudges().length, 2);
   S.recordOwnerActivity(pid);
   notes.length = 0;
   advanceClock(S.AWAY_NUDGE_MS + MIN);
@@ -244,7 +241,7 @@ await check('the presence tag says here or away and since when', () => {
 });
 
 
-await check('what an action records while it is handled stays in its session; the end note lists the facts', () => {
+await check('what an action records while it is handled stays in its session', () => {
   if (S.presence(pid).state === 'session') S.stepAway(pid);
   advanceClock(60 * MIN);
   notes.length = 0;
@@ -257,8 +254,7 @@ await check('what an action records while it is handled stays in its session; th
   S.sessionTick();
   const last = S.listPeriods(pid).find((x) => x.kind === 'session')!;
   assert.equal(last.counts.owner, 1, 'the message belongs to the session');
-  const end = notes.find((n) => n.includes('summarize_session'))!;
-  assert.match(end, /Please tidy the notes/);
+  assert.equal(notes.filter((n) => n.includes('summarize_session')).length, 0, 'no summary turn');
   notes.length = 0;
 });
 

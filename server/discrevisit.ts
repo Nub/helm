@@ -1,8 +1,9 @@
 import { all, get, now, run, tx } from './db.ts';
+import { moveRequest } from './reqstate.ts';
 import type { Row } from './db.ts';
 import { touchProject } from './store.ts';
 import { getChoice } from './settings.ts';
-import { createRequest, withdrawRequest } from './requests.ts';
+import { NOT_HOLDER, createRequest, withdrawRequest } from './requests.ts';
 import { addTaskMessage, getTask, isDiscussion } from './tasks.ts';
 import type { Author } from './tasks.ts';
 import { proposedConclusion, settleDiscussion, reopenDiscussion } from './discussions.ts';
@@ -80,7 +81,7 @@ function fileReminder(d: Row, days: number) {
 export function checkDiscussions(projectId?: string, at = now()): { reminded: number; staled: number; reset: number } {
   const out = { reminded: 0, staled: 0, reset: 0 };
   const rows = all(
-    `SELECT * FROM tasks WHERE kind = 'discussion' AND state IN ('open', 'stale') AND requests_agent_id IS NULL AND COALESCE(inbox_archive, 0) = 0 ${projectId ? 'AND project_id = ?' : ''}`,
+    `SELECT * FROM tasks WHERE kind = 'discussion' AND state IN ('open', 'stale') AND ${NOT_HOLDER()} ${projectId ? 'AND project_id = ?' : ''}`,
     ...(projectId ? [projectId] : []),
   );
   for (const d of rows) {
@@ -141,7 +142,7 @@ export async function onRevisitAnswer(item: Row, choice: string | undefined, dis
     return false;
   }
   if (!payload.revisit) return false;
-  run('UPDATE inbox SET status = ?, answer = ?, answered_at = ? WHERE id = ?', dismissed ? 'dismissed' : 'answered', dismissed ? 'Dismissed' : choice ?? '', now(), item.id);
+  moveRequest(item.id, dismissed ? 'dismissed' : 'answered', { answer: dismissed ? 'Dismissed' : choice ?? '' }, { from: ['open'] });
   const d = getTask(payload.revisit);
   if (!d || !isDiscussion(d) || dismissed) {
     touchProject(item.project_id);

@@ -82,20 +82,20 @@ test('a session runs at its task\'s tier; the director at the strongest, a helpe
 
 test('going Active: a check first; Skilled by default ("default: hard to judge"); another tier needs its reason', async () => {
   const { project, call } = setup();
-  const none = await call('create_task', { title: 'No check', description: 'x', state: 'active' });
+  const none = await call('create_task', { title: 'No check', description: 'x', state: 'active', touches: ['a.ts'] });
   assert.ok(none.error && /has no check yet/.test(none.text), none.text);
-  const ok = await call('create_task', { title: 'With check', description: 'x', state: 'active', check: 'npm test' });
+  const ok = await call('create_task', { title: 'With check', description: 'x', state: 'active', touches: ['a.ts'], check: 'npm test' });
   assert.ok(!ok.error, ok.text);
   const t = created(project.id, 'With check');
   assert.deepEqual([t.tier, t.tier_reason, t.check_how], ['skilled', tiers.DEFAULT_REASON, 'npm test']);
-  const light = await call('create_task', { title: 'Light one', description: 'x', state: 'active', check: 'npm test', tier: 'light' });
+  const light = await call('create_task', { title: 'Light one', description: 'x', state: 'active', touches: ['a.ts'], check: 'npm test', tier: 'light' });
   assert.ok(light.error && /needs tier_reason/.test(light.text));
   // Through update_task too.
   const w = await call('create_task', { title: 'Later', description: 'x', state: 'waiting', tier: 'routine', tier_reason: 'Rename across files, named test.' });
   assert.ok(!w.error, w.text);
   const later = created(project.id, 'Later');
-  assert.ok((await call('update_task', { task: later.id, state: 'active' })).error, 'no check');
-  const up = await call('update_task', { task: later.id, state: 'active', check: 'npm test', parallel_reason: 'Different files.' });
+  assert.ok((await call('update_task', { task: later.id, state: 'active', touches: ['a.ts'] })).error, 'no check');
+  const up = await call('update_task', { task: later.id, state: 'active', touches: ['a.ts'], check: 'npm test', parallel_reason: 'Different files.' });
   assert.ok(!up.error, up.text);
   assert.deepEqual([task(later.id).tier, task(later.id).state], ['routine', 'active']);
 });
@@ -112,31 +112,14 @@ test('the user\'s own Start is never refused: no check, beside other work; Skill
   assert.deepEqual([task(w.id).state, task(w.id).tier, task(w.id).tier_reason], ['active', 'skilled', 'started by the user']);
 });
 
-test('two review rounds at most: each changes_needed moves the task up a tier, never past Skilled; a third is refused until narrowed', async () => {
+test('message_agent answers a question by its ref; it takes no verdict', async () => {
   const { project, director, call } = setup();
   const s = JSON.parse(project.structure);
-  await call('create_task', { title: 'Fix it', description: 'x', state: 'active', check: 'npm test', tier: 'routine', tier_reason: 'Small and named.' });
-  const t = created(project.id, 'Fix it');
   const eng = runtime.createAgent(project, director, s.roles.find((r: any) => r.id === 'builder'), 'Engineer', 'x');
-  db.run('UPDATE agents SET task_id = ? WHERE id = ?', t.id, eng.id);
-  const review = () => {
-    const asker = db.get('SELECT * FROM agents WHERE id = ?', eng.id)!;
-    return consults.fileConsult(asker, director, t.id, { kind: 'review', r: { summary: 'Look', where: 'branch', verified: 'tests' } as any }).consult.id as string;
-  };
-  for (const want of ['skilled', 'skilled']) {
-    const id = review();
-    const res = await call('message_agent', { agent: eng.id, message: 'Fix the edge case.', reply_to: id, verdict: 'changes_needed' });
-    assert.ok(!res.error, res.text);
-    assert.equal(task(t.id).tier, want);
-  }
-  const third = await call('message_agent', { agent: eng.id, message: 'Again.', reply_to: review(), verdict: 'changes_needed' });
-  assert.ok(third.error && /Two review rounds at most/.test(third.text), third.text);
-  assert.ok(db.all("SELECT body FROM task_messages WHERE task_id = ? AND body LIKE 'Moved up from Routine to Skilled%'", t.id).length);
-  assert.ok(db.all("SELECT body FROM task_messages WHERE task_id = ? AND body LIKE 'Stays at Skilled%never moves work to Deep%'", t.id).length);
-  // Narrowed: rounds count afresh.
-  await call('update_task', { task: t.id, description: 'Only the edge case now.' });
-  const after = await call('message_agent', { agent: eng.id, message: 'One more.', reply_to: review(), verdict: 'changes_needed' });
-  assert.ok(!after.error, after.text);
+  const id = consults.fileConsult(eng, director, null, { kind: 'question', q: { question: 'Which?' } }).consult.id as string;
+  const res = await call('message_agent', { agent: eng.id, message: 'This one.', reply_to: id });
+  assert.ok(!res.error, res.text);
+  assert.equal(db.get('SELECT status FROM consults WHERE id = ?', id)!.status, 'answered');
 });
 
 test('a progress-check flag moves the task up; usage is recorded by tier; the director is told the tiers and rules', async () => {
@@ -153,7 +136,7 @@ test('a progress-check flag moves the task up; usage is recorded by tier; the di
   const prompt = structure.buildSystemPrompt(project, s, s.roles[0], director, undefined);
   assert.match(prompt, /# Tiers and the rules Helm enforces/);
   assert.match(prompt, /Skilled \(Opus 5\.5\)/);
-  assert.match(prompt, /Reviewing a task marked for review is your own job/);
+  assert.doesNotMatch(prompt, /request_review|review-request|marked for review|review rounds/i);
   assert.match(prompt, /# Builders\nYou plan, brief and ask; you do not start agents/);
   assert.doesNotMatch(prompt, /spawn_agent/);
 });
@@ -188,15 +171,14 @@ test('Fable is the director\'s: no escalation reaches Deep, Deep needs a listed 
   assert.equal(task(t.id).tier, 'skilled');
   assert.equal(rules.resetEscalatedDeep(), 0, 'once');
   // Deep without a listed reason is refused, "open-ended" included; with one it is recorded with its words.
-  const bare = await call('create_task', { title: 'Design', description: 'x', state: 'active', check: 'a doc', tier: 'deep', tier_reason: 'Open-ended design.' });
+  const bare = await call('create_task', { title: 'Design', description: 'x', state: 'active', touches: ['a.ts'], check: 'a doc', tier: 'deep', tier_reason: 'Open-ended design.' });
   assert.ok(bare.error && /Deep \(Fable\) is for directing/.test(bare.text), bare.text);
-  const noLine = await call('create_task', { title: 'Design 2', description: 'x', state: 'active', check: 'a doc', tier: 'deep', deep_reason: 'system_design' });
+  const noLine = await call('create_task', { title: 'Design 2', description: 'x', state: 'active', touches: ['a.ts'], check: 'a doc', tier: 'deep', deep_reason: 'system_design' });
   assert.ok(noLine.error && /needs tier_reason/.test(noLine.text));
-  const okDeep = await call('create_task', { title: 'Design 3', description: 'x', state: 'active', check: 'a doc', tier: 'deep', deep_reason: 'system_design', tier_reason: 'Changes how every project stores tasks.' });
+  const okDeep = await call('create_task', { title: 'Design 3', description: 'x', state: 'active', touches: ['a.ts'], check: 'a doc', tier: 'deep', deep_reason: 'system_design', tier_reason: 'Changes how every project stores tasks.' });
   assert.ok(!okDeep.error, okDeep.text);
   const d = created(project.id, 'Design 3');
-  assert.equal(d.tier, 'deep');
-  assert.equal(d.tier_reason, 'System-wide design decision: Changes how every project stores tasks.');
+  assert.equal(d.tier, 'skilled'); // only a proposal: the user approves (tiers.test.ts)
   const up = await call('update_task', { task: t.id, tier: 'deep', tier_reason: 'It is hard.' });
   assert.ok(up.error && /deep_reason/.test(up.text));
   void director;

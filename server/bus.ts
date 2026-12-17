@@ -10,6 +10,8 @@ export type BusMessage =
   | { type: 'hosts' }
   | { type: 'toolbox' }
   | { type: 'disk' }
+  /** A phone notification was sent or its receipt came in (Setup's device list). */
+  | { type: 'push' }
   /** The runner (server/runner.ts) started, stopped or changed build. */
   | { type: 'runner' }
   | { type: 'project'; projectId: string }

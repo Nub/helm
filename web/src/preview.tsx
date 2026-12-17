@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { ShareButton } from './share';
 import type { Preview } from './api';
 import { Chart, Icon, Markdown, ago, href, parseChart } from './ui';
@@ -7,6 +8,8 @@ import type { ViewerItem } from './viewer';
 import { AnnotateButton, FeedbackMarker, openAnnotator, projectFromHash } from './annotate';
 import { MultiCompare } from './multicompare';
 import { findPlottable, firstLine } from './plottable';
+import { SITE_SANDBOX, SiteFrame } from './siteviewer';
+import type { SiteRef } from './siteviewer';
 
 /** Open the annotation editor on one image of a preview: side '' (an image preview), 'before'/'after', or 'step:N'. */
 const annotate = (p: Preview, side: string, file: string, what: string) =>
@@ -93,10 +96,10 @@ export function PreviewTile({ p, onOpen }: { p: Preview; onOpen: () => void }) {
             <span className="media-label steps-label">{guide.steps.length === 1 ? '1 step' : `${guide.steps.length} steps`}</span>
           </>
         )}
-        {['html', 'pdf', 'link'].includes(p.kind) && (
+        {['html', 'pdf', 'link', 'site'].includes(p.kind) && (
           <div className="tile-glyph">
             <Icon name={p.kind === 'link' ? 'external' : 'previews'} size={30} />
-            <span>{p.kind === 'html' ? 'Page' : p.kind === 'pdf' ? 'PDF' : 'Link'}</span>
+            <span>{p.kind === 'html' ? 'Page' : p.kind === 'pdf' ? 'PDF' : p.kind === 'site' ? 'Site' : 'Link'}</span>
           </div>
         )}
       </div>
@@ -114,7 +117,7 @@ export function PreviewTile({ p, onOpen }: { p: Preview; onOpen: () => void }) {
 // ---------- full form ----------
 
 /** The preview itself, as shown in the viewer: media for files, interactive views for comparisons and guides. */
-export function PreviewBody({ p }: { p: Preview }) {
+export function PreviewBody({ p, full }: { p: Preview; full?: boolean }) {
   const text = useFileText(p, p.kind === 'markdown' || p.kind === 'text');
   const chart = p.kind === 'chart' ? parseChart(p.content) : null;
   const compare = parseCompare(p);
@@ -137,6 +140,7 @@ export function PreviewBody({ p }: { p: Preview }) {
     </>
   );
   const url = p.file ? fileUrl(p.file) : '';
+  const site = parseSite(p);
   return (
     <div className={`viewer-media viewer-${p.kind}`}>
       {p.kind === 'image' && (
@@ -150,19 +154,25 @@ export function PreviewBody({ p }: { p: Preview }) {
           </div>
         </div>
       )}
-      {p.kind === 'video' && <video src={url} controls playsInline autoPlay muted />}
+      {p.kind === 'video' && <video src={url} controls loop playsInline autoPlay muted />}
       {chart && (
         <>
           <Chart spec={chart} />
           <FullScreen onClick={() => openViewer([{ node: <div className="zv-chart"><Chart spec={chart} /></div>, width: 640, height: 360, label: p.title }])} />
         </>
       )}
-      {p.kind === 'markdown' && <ChartedMarkdown text={text ?? ''} />}
-      {p.kind === 'text' && <pre>{text}</pre>}
+      {p.kind === 'markdown' && <Capped full={full}><ChartedMarkdown text={text ?? ''} /></Capped>}
+      {p.kind === 'text' && <Capped full={full}><pre>{text}</pre></Capped>}
       {(p.kind === 'html' || p.kind === 'pdf') && (
         <>
           <iframe src={url} title={p.title} sandbox={p.kind === 'html' ? 'allow-scripts' : undefined} />
           <FullScreen onClick={() => openFrame({ src: url, title: p.title, sandbox: p.kind === 'html' ? 'allow-scripts' : undefined })} />
+        </>
+      )}
+      {site && (
+        <>
+          <SiteFrame src={site.url} title={p.title} site={siteRef(p)} />
+          <FullScreen onClick={() => openFrame({ src: site.url, title: p.title, site: siteRef(p) })} />
         </>
       )}
       {p.kind === 'link' && (
@@ -170,6 +180,38 @@ export function PreviewBody({ p }: { p: Preview }) {
           <Icon name="external" size={16} /> {p.content}
         </a>
       )}
+    </div>
+  );
+}
+
+/** Inline text previews: fixed height, scrolling inside, a soft fade at the bottom while there is more. Full height in the viewer. */
+function Capped({ full, children }: { full?: boolean; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+  const measure = () => {
+    const el = ref.current;
+    if (el) setMore(el.scrollHeight - el.scrollTop - el.clientHeight > 4);
+  };
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || full) return;
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  if (full) return <>{children}</>;
+  return (
+    <div
+      ref={ref}
+      className={`capped${more ? ' more' : ''}${scrolled ? ' scrolled' : ''}`}
+      onScroll={(e) => {
+        setScrolled(e.currentTarget.scrollTop > 0);
+        measure();
+      }}
+    >
+      {children}
     </div>
   );
 }
@@ -262,11 +304,28 @@ export function GuideView({ g, p }: { g: GuideContent; p?: Preview }) {
 
 const TEXT_KINDS = ['markdown', 'text'];
 
+/**
+ * A hosted site's version (server/sites.ts): opened sandboxed, never with allow-same-origin, so its code runs in an
+ * opaque origin and cannot reach Helm's API with the user's session (server/sitesweb.ts says why).
+ */
+export { SITE_SANDBOX };
+/** Where a site's Send goes (siteviewer.tsx): the preview's task, else the project's conversation. */
+const siteRef = (p: Preview): SiteRef => ({ previewId: p.id, projectId: p.project_id ?? projectFromHash(), taskId: p.task_id });
+export function parseSite(p: Preview): { url: string; name: string; version: number } | null {
+  if (p.kind !== 'site' || !p.content) return null;
+  try {
+    const s = JSON.parse(p.content);
+    return typeof s.url === 'string' && s.url.startsWith('/sites/') ? s : null;
+  } catch {
+    return null;
+  }
+}
+
 /** A markdown or text preview as a picture: a mini chart of its plottable table, else a card with its title and first line. */
 function TextThumb({ p }: { p: Preview }) {
   const text = useFileText(p, true);
   const plot = useMemo(() => findPlottable(text), [text]);
-  if (plot) return <div className="thumb-chart"><Chart spec={plot.spec} compact /></div>;
+  if (plot) return <div className="thumb-chart"><Chart spec={{ ...plot.spec, title: p.title }} compact /></div>;
   const line = firstLine(text, p.title);
   return (
     <div className="thumb-card">
@@ -284,7 +343,7 @@ export function PreviewThumb({ p }: { p: Preview }) {
   const img = previewImage(p);
   if (img) return <img src={img} alt="" loading="lazy" />;
   const chart = p.kind === 'chart' ? parseChart(p.content) : null;
-  if (chart) return <div className="thumb-chart"><Chart spec={chart} compact /></div>;
+  if (chart) return <div className="thumb-chart"><Chart spec={{ ...chart, title: chart.title ?? p.title }} compact /></div>;
   return TEXT_KINDS.includes(p.kind) ? <TextThumb p={p} /> : null;
 }
 

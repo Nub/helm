@@ -1,4 +1,4 @@
-import { all, db, get, now, run, tx } from './db.ts';
+import { addColumn, all, db, get, now, run, tx } from './db.ts';
 import type { Row } from './db.ts';
 import { activityText } from './activitystats.ts';
 import { taskTimes } from './worktime.ts';
@@ -7,12 +7,13 @@ import { getTiers } from './tiers.ts';
 import { userZone } from './clock.ts';
 import { getChoice } from './settings.ts';
 import { eventTrigger, turnInbound } from './turns.ts';
-import { onTaskUsage } from './usage.ts';
+import { onTaskUsage, taskWorkTokens } from './usage.ts';
 import { hostFreeWaitMs, idleWaitMs } from './commands.ts';
 import { idleSplit } from './watchdog.ts';
 import { recordRework, reworkRows } from './rework.ts';
 import type { Periods } from './rework.ts';
 import { projectsReset, resetInfo, sinceSql } from './telemetryreset.ts';
+import { gptTaskUsage } from './codex.ts';
 
 /**
  * Telemetry: one row per finished task, kept in its own table (task_telemetry) so it outlives the history it was
@@ -59,27 +60,22 @@ CREATE TABLE IF NOT EXISTS telemetry_state (key TEXT PRIMARY KEY, value TEXT NOT
 // ran_fresh: 1 when a fresh builder built the task (dispatch.ts), 0 when the standing Builder did in its own context, null otherwise.
 // The watchdog's split of between-turn time (watchdog.ts): idle with nothing pending, waiting on a request, busy on commands.
 for (const c of ['work_ms', 'ship_ms', 'queued_ms', 'wait_you_ms', 'review_ms', 'live_ms', 'ran_fresh', 'idle_none_ms', 'idle_request_ms', 'idle_busy_ms']) {
-  if (!(db.prepare('PRAGMA table_info(task_telemetry)').all() as { name: string }[]).some((x) => x.name === c)) {
-    try {
-      db.exec(`ALTER TABLE task_telemetry ADD COLUMN ${c} INTEGER`);
-    } catch (err) {
-      if (!/duplicate column/.test(String((err as Error).message))) throw err;
-    }
-  }
+  addColumn('task_telemetry', c, 'INTEGER');
 }
 // Waiting that could have been work (commands.ts): commands running with nothing else in hand, and a host of the
 // project sitting free while a heavy job of the task queued.
 // Progress checks (progress.ts): flags raised on the task and re-plans recorded after them.
 for (const c of ['wait_idle_ms', 'host_free_wait_ms', 'progress_flags', 'replans', 'check_not_run']) {
-  // The runner and the web service may both start at once: the other one adding it first is fine.
-  if (!(db.prepare('PRAGMA table_info(task_telemetry)').all() as { name: string }[]).some((x) => x.name === c)) {
-    try {
-      db.exec(`ALTER TABLE task_telemetry ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
-    } catch (err) {
-      if (!/duplicate column/.test(String((err as Error).message))) throw err;
-    }
-  }
+  addColumn('task_telemetry', c, 'INTEGER NOT NULL DEFAULT 0');
 }
+
+// Work tokens (usage.ts taskWorkTokens: null for a task with rows from before the split, Nov 24 2026) and the first
+// builder's starting size. The token figures here (per task, fresh or not, the costliest) use work tokens only.
+addColumn('task_telemetry', 'work_tokens', 'INTEGER');
+addColumn('task_telemetry', 'start_context', 'INTEGER');
+// GPT calls for the task (codex.ts gptTaskUsage: the media tools' calls), counted apart from Claude's tokens.
+addColumn('task_telemetry', 'gpt_calls', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('task_telemetry', 'gpt_tokens', 'INTEGER NOT NULL DEFAULT 0');
 
 /** A follow-up task names a finished one within this long of its finish. */
 export const FOLLOWUP_MS = 7 * 24 * 3600_000;
@@ -135,6 +131,11 @@ function modeOf(t: Row, backfill: boolean, builderWorked: boolean): string {
   if (!backfill) return 'builder';
   return builderWorked || get('SELECT 1 FROM builder_batch WHERE task_id = ?', t.id) ? 'builder' : 'team';
 }
+
+const gptCols = (taskId: string) => {
+  const g = gptTaskUsage(taskId);
+  return { gpt_calls: g.calls, gpt_tokens: g.tokens };
+};
 
 /** A finished task's work time and time to ship, as task_telemetry columns (null where unknown). */
 function timesCols(t: Row): Row {
@@ -219,6 +220,9 @@ export function telemetryRow(t: Row, backfill = false): Row {
     tokens_directing: known ? directing : null,
     tokens_building: known ? building : null,
     tokens_subagents: known ? subagents : null,
+    work_tokens: taskWorkTokens(t.id),
+    start_context: t.start_context ?? null,
+    ...gptCols(t.id),
     active_ms: Number(t.active_ms ?? 0),
     created_at: Number(t.became_task_at ?? t.created_at),
     started_at: t.started_at ?? null,
@@ -253,7 +257,7 @@ const COLS = [
   'task_id', 'project_id', 'title', 'state', 'tier', 'work_mode', 'who', 'agents_n', 'helpers_n', 'subagents_n', 'tokens', 'tokens_directing', 'tokens_building',
   'tokens_subagents', 'active_ms', 'created_at', 'started_at', 'finished_at', 'wait_user_ms', 'wait_commands_ms', 'wait_idle_ms', 'host_free_wait_ms', 'review_rounds', 'director_turns', 'followup_task_id',
   'progress_flags', 'replans', 'work_ms', 'ship_ms', 'queued_ms', 'wait_you_ms', 'review_ms', 'live_ms', 'check_not_run', 'ran_fresh',
-  'idle_none_ms', 'idle_request_ms', 'idle_busy_ms',
+  'idle_none_ms', 'idle_request_ms', 'idle_busy_ms', 'work_tokens', 'start_context', 'gpt_calls', 'gpt_tokens',
 ];
 function store(r: Row, backfilled: boolean) {
   run(
@@ -352,6 +356,15 @@ export function backfillTelemetry(): { attributed: number; rows: number } {
       run("INSERT OR REPLACE INTO telemetry_state (key, value) VALUES ('work_times', ?)", String(now()));
     });
   }
+  // Once: work tokens and starting size for rows recorded before they were kept.
+  if (!get("SELECT 1 FROM telemetry_state WHERE key = 'work_tokens'")) {
+    tx(() => {
+      for (const r of all('SELECT m.task_id, t.start_context FROM task_telemetry m LEFT JOIN tasks t ON t.id = m.task_id')) {
+        run('UPDATE task_telemetry SET work_tokens = ?, start_context = ? WHERE task_id = ?', taskWorkTokens(r.task_id), r.start_context ?? null, r.task_id);
+      }
+      run("INSERT OR REPLACE INTO telemetry_state (key, value) VALUES ('work_tokens', ?)", String(now()));
+    });
+  }
   const missing = all("SELECT * FROM tasks WHERE kind = 'task' AND state IN ('done', 'dropped') AND finished_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM task_telemetry m WHERE m.task_id = tasks.id)");
   tx(() => {
     for (const t of missing) store(telemetryRow(t, true), true);
@@ -381,10 +394,15 @@ export type Summary = {
   ship: { median: number | null; n: number; shares: { queued: number; working: number; waitingYou: number; review: number } | null };
   /** The current period's builder tasks split by how they ran: a fresh builder per task, or the standing Builder. */
   fresh: FreshSplit;
+  /** The current period's fresh sessions: chosen by the agent (fresh_context) or at the builder window, and the context at each. */
+  restarts: RestartSplit;
   /** The reset the view counts from (null: none), whether it ignores it (Show all time), and how many projects have their own. */
   reset: ReturnType<typeof resetInfo>;
   allTime: boolean;
   projectsReset: number;
+  /** Haiku checks (haiku.ts) in the current period, by kind; and the user's messages tagged correction in each of the last 8 weeks. */
+  haiku: HaikuKindStats[];
+  corrections: { labels: string[]; values: number[] };
   projects: { id: string; name: string }[];
   tiers: string[];
   modes: string[];
@@ -464,13 +482,14 @@ export function modelUse(f: Filter, from: number, to: number): { byModel: { mode
   const args: unknown[] = [from, to];
   if (f.project) (where.push('u.project_id = ?'), args.push(f.project));
   const rows = all(
-    `SELECT COALESCE(u.tier, 'none') AS tier,
+    `SELECT CASE WHEN u.account = 'gpt' THEN 'gpt' ELSE COALESCE(u.tier, 'none') END AS tier,
             SUM(u.tokens) AS tokens,
             SUM(CASE WHEN u.who = 'director' OR (u.who IS NULL AND a.parent_id IS NULL) THEN 0 ELSE u.tokens END) AS work
        FROM token_usage u LEFT JOIN agents a ON a.id = u.agent_id WHERE ${where.join(' AND ')}${sinceSql('u.at', 'u.project_id', f.allTime)} GROUP BY 1`,
     ...args,
   );
-  const model = (tier: string) => getTiers().find((t) => t.id === tier)?.model ?? 'unknown';
+  // GPT builders' rows (account 'gpt', gptbuilder.ts) are GPT's, whatever their task's tier.
+  const model = (tier: string) => (tier === 'gpt' ? 'gpt' : getTiers().find((t) => t.id === tier)?.model ?? 'unknown');
   const merged = new Map<string, { model: string; tier: string; tokens: number }>();
   for (const r of rows) {
     const m = model(String(r.tier));
@@ -496,8 +515,9 @@ export function deepTasks(f: Filter, from: number, to: number): Row[] {
 /** The four numbers over a set of rows (accepted = done; dropped tasks count nowhere) and the period's token totals. */
 export function metricsOf(rows: Row[], totals?: TokenTotals): Record<MetricKey, { value: number | null; n: number }> {
   const done = rows.filter((r) => r.state === 'done');
-  const known = done.filter((r) => r.tokens != null);
-  const tokens = known.reduce((n, r) => n + Number(r.tokens), 0);
+  // Work tokens only: tasks with rows from before the split are left out (work_tokens null).
+  const known = done.filter((r) => r.work_tokens != null);
+  const tokens = known.reduce((n, r) => n + Number(r.work_tokens), 0);
   // Work time, never waiting on the user (worktime.ts); tasks whose work time is unknown are left out of both.
   const worked = done.filter((r) => r.work_ms != null);
   const workH = worked.reduce((n, r) => n + Number(r.work_ms), 0) / HOUR;
@@ -511,7 +531,7 @@ export function metricsOf(rows: Row[], totals?: TokenTotals): Record<MetricKey, 
 }
 
 const META: Record<MetricKey, { label: string; unit: string; better: 'lower' | 'higher' }> = {
-  tokens: { label: 'Tokens per task', unit: 'tokens', better: 'lower' },
+  tokens: { label: 'Work tokens per task', unit: 'tokens', better: 'lower' },
   cycle: { label: 'Median work time', unit: 'ms', better: 'lower' },
   director: { label: 'Director share of all tokens', unit: '%', better: 'lower' },
   rate: { label: 'Tasks per work hour', unit: '/h', better: 'higher' },
@@ -560,10 +580,10 @@ export function telemetrySummary(f: Filter, at = now(), tz = userZone()): Summar
   // The slowest by work time and the costliest; each with its work time and, under its own name, its time to ship.
   const workOf = (r: Row) => (r.work_ms == null ? -1 : Number(r.work_ms));
   const slow = [...done].sort((a, b) => workOf(b) - workOf(a)).slice(0, 5);
-  const costly = done.filter((r) => r.tokens != null).sort((a, b) => b.tokens - a.tokens).slice(0, 5);
+  const costly = done.filter((r) => r.work_tokens != null).sort((a, b) => b.work_tokens - a.work_tokens).slice(0, 5);
   const table = [...new Map([...slow, ...costly].map((r) => [r.task_id, r])).values()]
     .sort((a, b) => workOf(b) - workOf(a))
-    .map((r) => ({ task_id: r.task_id, project_id: r.project_id, project: names.get(r.project_id) ?? r.project_id, title: r.title, work_ms: r.work_ms, ship_ms: r.ship_ms, tokens: r.tokens, biggest: biggestOf(r.task_id) }));
+    .map((r) => ({ task_id: r.task_id, project_id: r.project_id, project: names.get(r.project_id) ?? r.project_id, title: r.title, work_ms: r.work_ms, ship_ms: r.ship_ms, tokens: r.work_tokens, biggest: biggestOf(r.task_id), gpt_calls: Number(r.gpt_calls ?? 0), gpt_tokens: Number(r.gpt_tokens ?? 0) }));
   // Time to ship over the period's finished tasks: the median, and where all of it went.
   const curDone = inRange(curStart, end).filter((r) => r.state === 'done');
   const shipped = curDone.filter((r) => r.ship_ms != null && r.wait_you_ms != null);
@@ -586,7 +606,10 @@ export function telemetrySummary(f: Filter, at = now(), tz = userZone()): Summar
     ship,
     // What makes tasks slow (tasktime.ts): the items that cost the most across the period's finished tasks.
     slowItems: slowestItems(f.project ?? null, edges[0], end, 10, !!f.allTime),
+    haiku: haikuStats(f, curStart, end),
+    corrections: correctionsByWeek(f, at, tz),
     fresh: freshSplit(f, curStart, end),
+    restarts: restartSplit(f, curStart, end),
     reset: resetInfo(f.project ?? null),
     allTime: !!f.allTime,
     projectsReset: projectsReset(),
@@ -614,10 +637,10 @@ export function freshSplit(f: Filter, from: number, to: number): FreshSplit {
   }
   const per = (xs: number[]) => (xs.length ? Math.round((xs.reduce((a, b) => a + b, 0) / xs.length) * 10) / 10 : null);
   const group = (rs: Row[]): FreshGroup => {
-    const known = rs.filter((r) => r.tokens != null);
+    const known = rs.filter((r) => r.work_tokens != null);
     return {
       n: rs.length,
-      tokens: known.length ? Math.round(known.reduce((n, r) => n + Number(r.tokens), 0) / known.length) : null,
+      tokens: known.length ? Math.round(known.reduce((n, r) => n + Number(r.work_tokens), 0) / known.length) : null,
       work_ms: median(rs.filter((r) => r.work_ms != null).map((r) => Number(r.work_ms))),
       rework: per(rs.map((r) => rework.get(String(r.task_id)) ?? 0)),
       review_rounds: per(rs.map((r) => Number(r.review_rounds ?? 0))),
@@ -630,8 +653,39 @@ export function freshSplit(f: Filter, from: number, to: number): FreshSplit {
 export function freshSplitText(x: FreshSplit): string {
   if (!x.fresh.n) return '';
   const side = (g: FreshGroup) =>
-    `${g.n} task${g.n === 1 ? '' : 's'}, ${g.tokens == null ? 'tokens unknown' : `${tokensShort(g.tokens)} tokens`} per task, median work ${durText(g.work_ms)}, rework ${g.rework ?? 0} and review rounds ${g.review_rounds ?? 0} per task`;
+    `${g.n} task${g.n === 1 ? '' : 's'}, ${g.tokens == null ? 'tokens unknown' : `${tokensShort(g.tokens)} tokens`} per task, median work ${durText(g.work_ms)}, rework ${g.rework ?? 0}${g.review_rounds ? ` and review rounds ${g.review_rounds}` : ''} per task`;
   return `Fresh builders: ${side(x.fresh)}. Standing Builder: ${x.own.n ? side(x.own) : 'none'}.`;
+}
+
+// ---------- fresh sessions: chosen or at the window ----------
+
+/** Fresh sessions of one kind: how many, and the median and largest context they left. */
+export type RestartGroup = { n: number; median: number | null; max: number | null };
+export type RestartSplit = { chosen: RestartGroup; backstop: RestartGroup };
+
+/**
+ * The fresh sessions of [from, to) (context_summaries, contextsave.ts): 'fresh' rows the agent chose with
+ * fresh_context, 'restart' rows Helm made at the builder window. Whether agents use the meter shows in the split.
+ */
+export function restartSplit(f: Filter, from: number, to: number): RestartSplit {
+  const where = ["s.trigger IN ('fresh', 'restart')", 's.at >= ?', 's.at < ?'];
+  const args: unknown[] = [from, to];
+  if (f.project) (where.push('s.project_id = ?'), args.push(f.project));
+  // The table is contextsave.ts's (the runner and the web service both load it; a lone test may not).
+  const rows = !get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'context_summaries'") ? [] : all(`SELECT s.trigger, s.pre_tokens FROM context_summaries s WHERE ${where.join(' AND ')}${sinceSql('s.at', 's.project_id', f.allTime)}`, ...args);
+  const group = (trigger: string): RestartGroup => {
+    const rs = rows.filter((r) => r.trigger === trigger);
+    const ctx = rs.filter((r) => r.pre_tokens != null).map((r) => Number(r.pre_tokens));
+    return { n: rs.length, median: median(ctx), max: ctx.length ? Math.max(...ctx) : null };
+  };
+  return { chosen: group('fresh'), backstop: group('restart') };
+}
+
+/** The split as one line, or '' when there was no fresh session. */
+export function restartText(x: RestartSplit): string {
+  if (!x.chosen.n && !x.backstop.n) return '';
+  const side = (g: RestartGroup) => (g.n ? `${g.n} (median context ${g.median == null ? 'unknown' : tokensShort(g.median)}, largest ${g.max == null ? 'unknown' : tokensShort(g.max)})` : 'none');
+  return `Fresh sessions: chosen by the agent ${side(x.chosen)}; at the builder window ${side(x.backstop)}.`;
 }
 
 // ---------- export and the director's text ----------
@@ -646,10 +700,10 @@ const iso = (ms: unknown) => (ms == null ? '' : new Date(Number(ms)).toISOString
 /** Every row matching the filter as CSV (times ISO in UTC, durations in minutes, tokens blank when unknown). */
 export function telemetryCsv(f: Filter): string {
   const names = new Map(all('SELECT id, name FROM projects').map((p) => [String(p.id), String(p.name)]));
-  const head = ['task_id', 'project', 'title', 'state', 'tier', 'work_mode', 'who', 'agents', 'helpers', 'subagents', 'tokens', 'tokens_directing_this_task', 'tokens_building', 'tokens_subagents', 'active_min', 'created', 'started', 'finished', 'cycle_min', 'wait_user_min', 'wait_commands_min', 'wait_idle_min', 'host_free_wait_min', 'review_rounds', 'director_turns', 'followup_task_id', 'progress_flags', 'replans', 'work_min', 'ship_min', 'queued_min', 'waiting_on_you_min', 'review_min', 'live_min', 'ran_fresh', 'idle_nothing_pending_min', 'idle_on_request_min', 'idle_busy_commands_min', 'backfilled'];
+  const head = ['task_id', 'project', 'title', 'state', 'tier', 'work_mode', 'who', 'agents', 'helpers', 'subagents', 'tokens', 'tokens_directing_this_task', 'tokens_building', 'tokens_subagents', 'active_min', 'created', 'started', 'finished', 'cycle_min', 'wait_user_min', 'wait_commands_min', 'wait_idle_min', 'host_free_wait_min', 'review_rounds', 'director_turns', 'followup_task_id', 'progress_flags', 'replans', 'work_min', 'ship_min', 'queued_min', 'waiting_on_you_min', 'review_min', 'live_min', 'ran_fresh', 'idle_nothing_pending_min', 'idle_on_request_min', 'idle_busy_commands_min', 'backfilled', 'work_tokens', 'start_context', 'gpt_calls', 'gpt_tokens'];
   const min = (ms: unknown) => (ms == null ? '' : Math.round(Number(ms) / 600) / 100);
   const lines = telemetryRows(f).map((r) =>
-    [r.task_id, names.get(r.project_id) ?? r.project_id, r.title, r.state, r.tier, r.work_mode, r.who, r.agents_n, r.helpers_n, r.subagents_n, r.tokens, r.tokens_directing, r.tokens_building, r.tokens_subagents, min(r.active_ms), iso(r.created_at), iso(r.started_at), iso(r.finished_at), min(r.finished_at - r.created_at), min(r.wait_user_ms), min(r.wait_commands_ms), min(r.wait_idle_ms), min(r.host_free_wait_ms), r.review_rounds, r.director_turns, r.followup_task_id, r.progress_flags, r.replans, min(r.work_ms), min(r.ship_ms), min(r.queued_ms), min(r.wait_you_ms), min(r.review_ms), min(r.live_ms), r.ran_fresh, min(r.idle_none_ms), min(r.idle_request_ms), min(r.idle_busy_ms), r.backfilled]
+    [r.task_id, names.get(r.project_id) ?? r.project_id, r.title, r.state, r.tier, r.work_mode, r.who, r.agents_n, r.helpers_n, r.subagents_n, r.tokens, r.tokens_directing, r.tokens_building, r.tokens_subagents, min(r.active_ms), iso(r.created_at), iso(r.started_at), iso(r.finished_at), min(r.finished_at - r.created_at), min(r.wait_user_ms), min(r.wait_commands_ms), min(r.wait_idle_ms), min(r.host_free_wait_ms), r.review_rounds, r.director_turns, r.followup_task_id, r.progress_flags, r.replans, min(r.work_ms), min(r.ship_ms), min(r.queued_ms), min(r.wait_you_ms), min(r.review_ms), min(r.live_ms), r.ran_fresh, min(r.idle_none_ms), min(r.idle_request_ms), min(r.idle_busy_ms), r.backfilled, r.work_tokens, r.start_context, r.gpt_calls, r.gpt_tokens]
       .map(csvCell)
       .join(','),
   );
@@ -690,17 +744,121 @@ export function telemetryText(projectId: string, f: Omit<Filter, 'project' | 'pe
     for (const m of s.metrics) out.push(`- ${m.label}: ${metricText(m)} (before ${metricText({ key: m.key, value: m.prev })}; ${m.key === 'director' ? `${tokensShort(s.totals.total)} tokens in all` : `${m.n} task(s)`})`);
     out.push(`  By model: ${s.models.byModel.map((m) => `${m.model} ${tokensShort(m.tokens)}`).join(', ') || 'none'}. Work tokens at Deep: ${s.models.deepShare ?? 0}%.${s.deep.length ? ` Deep tasks: ${s.deep.map((t) => `[[${t.id}]] (${t.tier_reason || 'no reason'})`).join('; ')}.` : ''}`);
     out.push(`  Tokens: ${tokensShort(s.totals.directing)} directing, ${tokensShort(s.totals.building)} building, ${tokensShort(s.totals.subagents)} subagents. A task's own row (get_telemetry's table, the CSV) keeps "directing this task", the director's turns attributed to it.`);
+    out.push(`  ${haikuText(s.haiku)}`);
     const fr = freshSplitText(s.fresh);
     if (fr) out.push(`  ${fr}`);
+    const rs = restartText(s.restarts);
+    if (rs) out.push(`  ${rs}`);
     const pp = periodsOf(period);
     const idle = idleText(telemetryRows({ ...f, project: projectId }, pp.curStart, pp.end));
     if (idle) out.push(`  ${idle}`);
     const sh = s.ship;
-    out.push(`  Time to ship (created to done, a separate number): median ${sh.median == null ? 'none' : durText(sh.median)}${sh.shares ? `; of all of it queued ${sh.shares.queued}%, working ${sh.shares.working}%, waiting on the user ${sh.shares.waitingYou}%, review or checks ${sh.shares.review}%` : ''}.`);
+    out.push(`  Time to ship (created to done, a separate number): median ${sh.median == null ? 'none' : durText(sh.median)}${sh.shares ? `; of all of it queued ${sh.shares.queued}%, working ${sh.shares.working}%, waiting on the user ${sh.shares.waitingYou}%${sh.shares.review ? `, review or checks ${sh.shares.review}%` : ''}` : ''}.`);
     if (period === 'week') {
       out.push('Slowest (by work time) and costliest tasks, last 8 weeks:');
-      for (const r of s.table) out.push(`- [[${r.task_id}]]: took ${r.work_ms == null ? 'unknown' : durText(r.work_ms)} of work, ${r.ship_ms == null ? 'unknown' : durText(r.ship_ms)} to ship, tokens ${r.tokens == null ? 'unknown' : r.tokens}`);
+      for (const r of s.table) out.push(`- [[${r.task_id}]]: took ${r.work_ms == null ? 'unknown' : durText(r.work_ms)} of work, ${r.ship_ms == null ? 'unknown' : durText(r.ship_ms)} to ship, work tokens ${r.tokens == null ? 'unknown' : r.tokens}${r.gpt_calls ? `, GPT apart ${r.gpt_calls} calls, ${r.gpt_tokens} tokens` : ''}`);
     }
   }
+  const c = correctionsByWeek({ ...f, project: projectId });
+  out.push(`The user's messages tagged correction by Haiku, by week: ${c.labels.map((l, i) => `${l} ${c.values[i]}`).join(', ')}.`);
+  out.push(glossaryText(glossaryByWeek({ ...f, project: projectId })));
   return out.join('\n');
+}
+
+// ---------- Haiku checks ----------
+
+/** One kind of Haiku check over a period: calls, unsure answers, outcomes the callers recorded, hit rate and cost. */
+export type HaikuKindStats = { kind: string; n: number; unsure: number; agreed: number; overridden: number; hitRate: number | null; tokens: number; cost: number };
+
+/** haiku_decisions of [from, to) by kind; hit rate is agreed / (agreed + overridden), null before any outcome. */
+export function haikuStats(f: Filter, from: number, to: number): HaikuKindStats[] {
+  const rows = all(
+    `SELECT kind, COUNT(*) AS n, SUM(verdict = 'unsure') AS unsure, SUM(outcome = 'agreed') AS agreed, SUM(outcome = 'overridden') AS overridden,
+            SUM(tokens) AS tokens, SUM(cost_usd) AS cost
+       FROM haiku_decisions h WHERE created_at >= ? AND created_at < ?${f.project ? ' AND project_id = ?' : ''}${sinceSql('h.created_at', 'h.project_id', f.allTime)}
+      GROUP BY kind ORDER BY n DESC`,
+    ...[from, to, ...(f.project ? [f.project] : [])],
+  );
+  return rows.map((r) => {
+    const agreed = Number(r.agreed ?? 0), overridden = Number(r.overridden ?? 0);
+    return { kind: String(r.kind), n: Number(r.n), unsure: Number(r.unsure ?? 0), agreed, overridden, hitRate: agreed + overridden ? Math.round((agreed / (agreed + overridden)) * 1000) / 10 : null, tokens: Number(r.tokens ?? 0), cost: Number(r.cost ?? 0) };
+  });
+}
+
+/** The user's messages Haiku tagged correction (haiku.ts tagMessages), in each of the 8 weeks up to the one `at` is in. */
+export function correctionsByWeek(f: Filter, at = now(), tz = userZone()): { labels: string[]; values: number[] } {
+  const p = periodsOf('week', at, tz);
+  const values = p.edges.map((a, i) => {
+    const b = i + 1 < p.edges.length ? p.edges[i + 1] : p.end;
+    return Number(
+      get(
+        `SELECT COUNT(*) AS n FROM haiku_decisions h WHERE kind = 'message_tag' AND verdict = 'correction' AND created_at >= ? AND created_at < ?${f.project ? ' AND project_id = ?' : ''}${sinceSql('h.created_at', 'h.project_id', f.allTime)}`,
+        ...[a, b, ...(f.project ? [f.project] : [])],
+      )?.n ?? 0,
+    );
+  });
+  return { labels: p.labels, values };
+}
+
+// ---------- glossary activity ----------
+
+/** One week of glossary activity: terms created, aliases added, [[term_…]] references, glossary notes and their hit rate. */
+export type GlossaryWeek = { label: string; created: number; aliases: number; refs: number; notes: number; agreed: number; overridden: number; hitRate: number | null };
+
+/**
+ * Glossary activity in each of the 8 weeks up to the one `at` is in (glossary.ts term_history; glossarycheck.ts notes,
+ * the haiku_decisions of kind glossary with verdict note; references: [[term_…]] in agents' replies and thread posts).
+ */
+export function glossaryByWeek(f: Filter, at = now(), tz = userZone()): GlossaryWeek[] {
+  const p = periodsOf('week', at, tz);
+  const from = p.edges[0];
+  const proj = f.project ? ' AND h.project_id = ?' : '';
+  const args = (...xs: unknown[]) => [...xs, ...(f.project ? [f.project] : [])];
+  const history = all(`SELECT h.ts AS at, h.action, h.detail FROM term_history h WHERE h.ts >= ? AND h.ts < ?${proj}${sinceSql('h.ts', 'h.project_id', f.allTime)}`, ...args(from, p.end));
+  const notes = all(`SELECT h.created_at AS at, h.outcome FROM haiku_decisions h WHERE h.kind = 'glossary' AND h.verdict = 'note' AND h.created_at >= ? AND h.created_at < ?${proj}${sinceSql('h.created_at', 'h.project_id', f.allTime)}`, ...args(from, p.end));
+  const projects = f.project ? [f.project] : all('SELECT id FROM projects').map((r) => String(r.id));
+  const refs: number[] = [];
+  for (const id of projects) {
+    // By project, so each read uses the (project_id, ts) index.
+    for (const r of all(`SELECT e.ts AS at FROM events e WHERE e.project_id = ? AND e.ts >= ? AND e.ts < ? AND e.kind IN ('text', 'result') AND instr(e.data, '[[term_') > 0${sinceSql('e.ts', 'e.project_id', f.allTime)}`, id, from, p.end)) refs.push(Number(r.at));
+  }
+  for (const r of all(`SELECT m.created_at AS at FROM task_messages m JOIN tasks t ON t.id = m.task_id WHERE m.created_at >= ? AND m.created_at < ? AND instr(m.body, '[[term_') > 0${f.project ? ' AND t.project_id = ?' : ''}${sinceSql('m.created_at', 't.project_id', f.allTime)}`, ...args(from, p.end))) refs.push(Number(r.at));
+  // "alias "a", "b" added" in a change's detail: one per quoted wording.
+  const aliasesIn = (detail: string) => {
+    const m = /alias ((?:"[^"]*"(?:, )?)+) added/.exec(detail);
+    return m ? (m[1].match(/"[^"]*"/g) ?? []).length : 0;
+  };
+  return p.edges.map((a, i) => {
+    const b = i + 1 < p.edges.length ? p.edges[i + 1] : p.end;
+    const inWeek = (x: unknown) => Number(x) >= a && Number(x) < b;
+    const h = history.filter((r) => inWeek(r.at));
+    const n = notes.filter((r) => inWeek(r.at));
+    const agreed = n.filter((r) => r.outcome === 'agreed').length;
+    const overridden = n.filter((r) => r.outcome === 'overridden').length;
+    return {
+      label: p.labels[i],
+      created: h.filter((r) => r.action === 'created').length,
+      aliases: h.reduce((s, r) => s + aliasesIn(String(r.detail ?? '')), 0),
+      refs: refs.filter(inWeek).length,
+      notes: n.length,
+      agreed,
+      overridden,
+      hitRate: agreed + overridden ? Math.round((agreed / (agreed + overridden)) * 1000) / 10 : null,
+    };
+  });
+}
+
+/** The weeks as one line for the director (get_telemetry, the weekly review). */
+export function glossaryText(weeks: GlossaryWeek[]): string {
+  return `Glossary activity, by week (terms created / aliases added / [[term_…]] references / glossary notes, hit rate): ${weeks
+    .map((w) => `${w.label} ${w.created}/${w.aliases}/${w.refs}/${w.notes}${w.notes ? ` (${w.hitRate == null ? 'no outcomes yet' : `${w.hitRate}%`})` : ''}`)
+    .join(', ')}.`;
+}
+
+const usd = (x: number) => (x >= 1 ? `$${x.toFixed(2)}` : `$${x.toFixed(4)}`);
+export function haikuText(stats: HaikuKindStats[]): string {
+  if (!stats.length) return 'Haiku checks: none.';
+  return `Haiku checks: ${stats
+    .map((s) => `${s.kind} ${s.n} call(s)${s.unsure ? ` (${s.unsure} unsure)` : ''}, hit rate ${s.hitRate == null ? 'no outcomes yet' : `${s.hitRate}% (${s.agreed} agreed, ${s.overridden} overridden)`}, ${usd(s.cost)}`)
+    .join('; ')}.`;
 }

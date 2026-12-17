@@ -23,8 +23,14 @@ import { config } from './config.ts';
 import { decideLan, decideProxySignIn, defaultAllowedHosts } from './lan.ts';
 import type { LanSettings } from './lan.ts';
 import { all, get, newId, now, run, tx } from './db.ts';
+import { openRequestRows } from './reqstate.ts';
 import type { Row } from './db.ts';
-import { allHostViews, attachHost, checkHost, createHost, deleteHost, detachHost, getHost, hostFields, hostsChanged, projectHostViews, sampleForPage, updateHost } from './hosts.ts';
+import { MAX_RECIPES, MAX_RUNS, baselinesView, removeRecipe, saveRecipe } from './baselinestore.ts';
+import type { RecipeInput } from './baselinestore.ts';
+import { gpuMarks, MAX_RULES, removeRule, rules, saveRule } from './rulestore.ts';
+import type { RuleInput } from './rulestore.ts';
+import { findProjectHost, allHostViews, attachHost, checkHost, createHost, deleteHost, detachHost, getHost, hostFields, hostsChanged, projectHostViews, projectQueue, sampleForPage, updateHost } from './hosts.ts';
+import { runningJobs } from './commands.ts';
 import { periodsOf, telemetryCsv, telemetrySummary } from './telemetry.ts';
 import { focusCached } from './focus.ts';
 import { reworkView } from './rework.ts';
@@ -35,15 +41,20 @@ import { answerInbox } from './answers.ts';
 import { askRunner, processRole, runnerStatus } from './runner.ts';
 import { VERSION, endWait, restartAgents, startAdopt, startLiveUpdate, versionInfo } from './liveupdate.ts';
 import { addJournal, addPreview, agentView, deletePreviewFiles, deletePreviewVersionFiles, getAgent, getProject, inboxView, listEvents, projectState, projectStructure, projectSummaries, previewVersions, resolvePreviewId, touchProject } from './store.ts';
-import { unreadThreads } from './crossproject.ts';
+import { crossLines } from './crossproject.ts';
 import { DEFAULT_COLD_DAYS, discussionView, filedLinks, listDiscussions, requestHolders } from './discussions.ts';
 import { createRequest, needingResponse } from './requests.ts';
 import { HANDOFF_MESSAGE, handoffInfo, handoffState, markHandoffSeen } from './handoff.ts';
 import { registerReportApi } from './reportapi.ts';
+import { fetchLine, lineCache, parseGitHubRepo } from './github.ts';
 import { registerAttachmentApi } from './attachmentapi.ts';
+import { registerSiteSubmit } from './sitesubmit.ts';
 import { registerAnnotationApi } from './annotations.ts';
 import { registerIdeasApi } from './ideasapi.ts';
+import { registerMapApi } from './mapapi.ts';
 import { registerAccountsApi } from './accountsapi.ts';
+import { registerCodexApi } from './codexapi.ts';
+import { gptAvailable } from './codex.ts';
 import { deleteProjectAttachments, pendingAttachments } from './attachments.ts';
 import { reportSummary } from './reports.ts';
 import { afterDocDeleted, docView, specState } from './spec.ts';
@@ -51,16 +62,22 @@ import { CREATE_QUESTION, hasCode, specWorkState } from './specwork.ts';
 import { registerSpecApi } from './specapi.ts';
 import { registerSearchApi } from './searchapi.ts';
 import { registerKnowledgeApi } from './knowledgeapi.ts';
+import { registerGlossaryApi } from './glossaryapi.ts';
+import { registerProjectToolsApi } from './projecttoolsapi.ts';
 import { registerDashboardApi } from './dashboardapi.ts';
 import { registerReleaseApi } from './releaseapi.ts';
 import { registerDownloadRoutes } from './dllinks.ts';
 import { dashboardSummary } from './dashboards.ts';
 import { releaseSummary } from './releases.ts';
 import { registerTaskApi } from './taskapi.ts';
+import { FIRST_PAGE, cursorOf, firstLists, parseCursor, registerPageApi } from './pages.ts';
+import { registerCompression } from './compress.ts';
+import { registerEtags } from './etag.ts';
+import { registerRecurringApi } from './recurringapi.ts';
 import { DEFAULT_MODE, changeMode, isStopped, modeCounts, modeView, resume as resumeProject, stopAll, windDown } from './projectmode.ts';
 import { registerToolboxApi } from './toolboxapi.ts';
 import { listDialogue } from './turns.ts';
-import { STATE_LABEL, USER, createTask, listTasks, setTaskState, unfiledNeedsCount, taskRef, taskView } from './tasks.ts';
+import { STATE_LABEL, USER, createTask, listTasks, setTaskState, taskRef, taskView } from './tasks.ts';
 import { EFFORTS, MODELS, defaultStructure } from './structure.ts';
 import { teamDetails } from './teamview.ts';
 import { attention } from './taskwatch.ts';
@@ -83,7 +100,16 @@ const COOKIE = 'helm_session';
 const AUTONOMY = ['supervised', 'edits', 'auto', 'full'];
 const sessionValue = createHash('sha256').update(`helm:${config.token}`).digest('hex');
 
+/**
+ * With a sign-in gate in front (HELM_TRUST_PROXY_SIGNIN), the passphrase is off: the only ways in are the gate and the
+ * local network (lan.ts). The passphrase stays in config.json, unused, so turning the gate off brings it back.
+ */
+const passphraseOn = () => !config.trustProxySignIn;
+/** The gate's name for the UI, or null without a gate ("1" means unnamed). */
+const gateName = () => (!config.trustProxySignIn ? null : config.trustProxySignIn === '1' ? 'the sign-in gate' : config.trustProxySignIn);
+
 function authed(req: FastifyRequest): boolean {
+  if (!passphraseOn()) return false;
   const raw = req.headers.cookie ?? '';
   const m = raw.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${COOKIE}=`));
   if (!m) return false;
@@ -124,9 +150,14 @@ export function registerApi(app: FastifyInstance) {
     const open = url.startsWith('/api/login') || url.startsWith('/api/session') || url === '/api/health';
     // /dl/<token> (dllinks.ts) is deliberately not guarded: a release download link the user made and shared works
     // without signing in. It serves only release files a live token names, and answers 404 to anything else.
-    const guarded = (url.startsWith('/api/') && !open) || url.startsWith('/artifacts/');
+    // /sites/ (sitesweb.ts) is guarded; the keyed /site-files/ it redirects to is not: the key is the credential.
+    // /hostdata/ (hostdataweb.ts) is not guarded either: hosts call it with a per-job key that only SSH delivers.
+    const guarded = (url.startsWith('/api/') && !open) || url.startsWith('/artifacts/') || url.startsWith('/sites/');
     if (guarded && !authed(req) && !viaWithoutCookie(req)) return bad(reply, 'Not signed in', 401);
   });
+  // ETags first: the tag is of the JSON, and a 304 has nothing left to compress.
+  registerEtags(app);
+  registerCompression(app);
   // Anything the owner does in a project (not viewing it) is activity that opens or extends a session (sessions.ts).
   // Before the handler, so a message it delivers to the director already carries the new presence.
   app.addHook('preHandler', async (req) => {
@@ -151,11 +182,13 @@ export function registerApi(app: FastifyInstance) {
   app.get('/api/session', async (req) => {
     const via = viaWithoutCookie(req) ?? (authed(req) ? 'cookie' : null);
     const signedInBy = via === 'sso' && config.trustProxySignIn !== '1' ? config.trustProxySignIn : null;
+    // gate: set when there is no passphrase (a sign-in gate is in front), so the login page points there instead.
     // Signed in: the time zone state too, so the page reports its zone only when it differs (server/clock.ts).
-    return { authed: via !== null, via, signedInBy, ...(via !== null ? { timeZone: zoneState() } : {}) };
+    return { authed: via !== null, via, signedInBy, gate: gateName(),...(via !== null ? { timeZone: zoneState() } : {}) };
   });
 
   app.post('/api/login', async (req, reply) => {
+    if (!passphraseOn()) return bad(reply, `No passphrase here: sign in through ${gateName()}`, 404);
     const { token } = (req.body ?? {}) as { token?: string };
     const a = Buffer.from(String(token ?? ''));
     const b = Buffer.from(config.token);
@@ -191,8 +224,38 @@ export function registerApi(app: FastifyInstance) {
     const id = (req.params as any).id;
     return { declared: declaredChecks(id), runs: all('SELECT id, commit_sha AS commit, status, failed_check, since_tasks, started_at, finished_at FROM check_runs WHERE project_id = ? ORDER BY id DESC LIMIT 10', id) };
   });
+  // Baselines (baselinestore.ts): Setup's list of recipes with their latest stored results, and the user's edit and remove.
+  app.get('/api/projects/:id/baselines', async (req) => {
+    const id = (req.params as any).id;
+    return { baselines: baselinesView(id), max: MAX_RECIPES, max_runs: MAX_RUNS, hosts: projectHostViews(id).map((h: any) => h.name) };
+  });
+  app.put('/api/projects/:id/baselines', async (req, reply) => {
+    const id = (req.params as any).id;
+    const b = (req.body ?? {}) as RecipeInput;
+    const res = saveRecipe(id, b, USER_NAME, (h) => !!findProjectHost(id, h));
+    if ('error' in res) return bad(reply, res.error);
+    return { baselines: baselinesView(id) };
+  });
+  app.delete('/api/projects/:id/baselines/:name', async (req, reply) => {
+    const { id, name } = req.params as any;
+    if (!removeRecipe(id, String(name))) return bad(reply, 'No such baseline.');
+    return { baselines: baselinesView(id) };
+  });
+  // Project rules (rulestore.ts): Setup's list with each rule's refusal count, and the user's edit and remove.
+  app.get('/api/projects/:id/rules', async (req) => ({ rules: rules((req.params as any).id), max: MAX_RULES, marks: gpuMarks((req.params as any).id) }));
+  app.put('/api/projects/:id/rules', async (req, reply) => {
+    const id = (req.params as any).id;
+    const res = saveRule(id, (req.body ?? {}) as RuleInput, USER_NAME);
+    if ('error' in res) return bad(reply, res.error);
+    return { rules: rules(id), max: MAX_RULES, marks: gpuMarks(id) };
+  });
+  app.delete('/api/projects/:id/rules/:name', async (req, reply) => {
+    const { id, name } = req.params as any;
+    if (!removeRule(id, String(name))) return bad(reply, 'No such rule.');
+    return { rules: rules(id), max: MAX_RULES, marks: gpuMarks(id) };
+  });
   /** Work tiers (tiers.ts): one table for the install, set by the user only. by_tier: tokens each tier used. */
-  app.get('/api/tiers', async () => ({ tiers: getTiers(), models: MODELS, efforts: EFFORTS, by_tier: tokensByTier() }));
+  app.get('/api/tiers', async () => ({ tiers: getTiers(), models: MODELS, efforts: EFFORTS, by_tier: tokensByTier(), gpt: gptAvailable() }));
   app.put('/api/tiers/:id', async (req, reply) => {
     const b = (req.body ?? {}) as Record<string, unknown>;
     const error = setTier((req.params as any).id, String(b.model ?? ''), String(b.effort ?? ''), MODELS.map((m) => m.id), EFFORTS);
@@ -239,6 +302,11 @@ export function registerApi(app: FastifyInstance) {
   });
 
   app.get('/api/version', async () => versionInfo(runnerStatus()));
+  // The open Update Helm request (batchclerk.ts files one at a time, in Helm's own project): shown with Update on the Helm page.
+  app.get('/api/version/request', async () => {
+    const r = get("SELECT i.* FROM inbox i JOIN projects p ON p.id = i.project_id WHERE i.status = 'open' AND p.archived = 0 AND json_extract(i.payload, '$.update_batch') = 1 ORDER BY i.created_at DESC LIMIT 1");
+    return { item: r ? inboxView(r) : null };
+  });
 
   // "Don't restart": end a restart of the agents (or the first deploy's switch) that waits for them; nothing rolls back.
   // "Switch to two services now": Helm still runs as one process though the system defines the two services.
@@ -328,8 +396,7 @@ export function registerApi(app: FastifyInstance) {
 
   // ---------- projects ----------
 
-  // unfiledNeeds: tasks that say they need the user with no request open (tasks.ts unfiledNeed).
-  app.get('/api/projects', async () => ({ projects: projectSummaries().map((p) => ({ ...p, unfiledNeeds: unfiledNeedsCount(p.id) })) }));
+  app.get('/api/projects', async () => ({ projects: projectSummaries() }));
 
   // Every task and discussion awaiting the user's response, across projects, grouped by project (the top bar's
   // "Needs you"). The same rows the Tasks and Discussions lists show; count is the number of open requests.
@@ -337,14 +404,21 @@ export function registerApi(app: FastifyInstance) {
   app.get('/api/overview', async () => overview());
   // The global Gallery (web/src/gallery.tsx): every preview's latest version across projects, newest first, with its
   // project and task; a big page's content is left out (its thumbnail is a text card from the title).
-  app.get('/api/gallery', async () => ({
-    items: all(
-      `SELECT p.id, p.project_id, p.agent_id, p.kind, p.title, p.caption, p.file, CASE WHEN length(p.content) > 20000 THEN NULL ELSE p.content END AS content, p.created_at, p.task_id, p.version,
+  // Newest first, FIRST_PAGE at a time (server/pages.ts): ?before=<cursor> for the next page.
+  app.get('/api/gallery', async (req) => {
+    const before = parseCursor((req.query as any)?.before);
+    const rows = all(
+      `SELECT p.id, p.project_id, p.agent_id, p.kind, p.title, p.caption, p.file, CASE WHEN length(p.content) > 4000 THEN NULL ELSE p.content END AS content, p.created_at, p.task_id, p.version,
          pr.name AS project_name, t.title AS task_title
        FROM previews p JOIN projects pr ON pr.id = p.project_id AND pr.archived = 0 LEFT JOIN tasks t ON t.id = p.task_id
-       ORDER BY p.created_at DESC LIMIT 300`,
-    ),
-  }));
+       ${before ? 'WHERE (p.created_at < ? OR (p.created_at = ? AND p.id < ?))' : ''}
+       ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
+      ...(before ? [before.at, before.at, before.id] : []), FIRST_PAGE + 1,
+    );
+    const items = rows.slice(0, FIRST_PAGE);
+    const last = items[items.length - 1];
+    return { items, cursor: rows.length > FIRST_PAGE && last ? cursorOf(last.created_at, last.id) : null };
+  });
   app.get('/api/needs', async () => needingResponse((t) => (t.kind === 'discussion' ? discussionView(t) : taskView(t))));
 
   // The open requests themselves, as the inbox listed them; kept for anything still asking for this path.
@@ -358,9 +432,8 @@ export function registerApi(app: FastifyInstance) {
 
   app.get('/api/inbox', async () => ({
     deferred: pendingReminders(),
-    items: all(
-      "SELECT inbox.*, projects.name AS project_name, agents.name AS agent_name FROM inbox JOIN projects ON projects.id = inbox.project_id LEFT JOIN agents ON agents.id = inbox.agent_id WHERE inbox.status = 'open' AND projects.archived = 0 ORDER BY inbox.blocking DESC, inbox.importance DESC, inbox.created_at",
-    ).map(inboxView),
+    // The same list every project view and task page reads (reqstate.ts openRequestRows).
+    items: openRequestRows().map(inboxView),
   }));
 
   app.post('/api/projects', async (req, reply) => {
@@ -466,7 +539,7 @@ export function registerApi(app: FastifyInstance) {
   });
   const projectStateView = (id: string) => {
     const state = projectState(id);
-    return state ? { ...state, coldDaysDefault: DEFAULT_COLD_DAYS, idleMinutesDefault: DEFAULT_IDLE_MINUTES, presence: presenceView(id), mode: modeView(id), attention: attention(id), docs: state.docs.map(docView), ...specState(id), specWork: specWorkState(id), handoff: handoffState(state.project), tasks: listTasks(id), discussions: listDiscussions(id), request_holders: requestHolders(id), xthreads: unreadThreads(id), request_records: all('SELECT id, title, state, inbox_archive FROM tasks WHERE project_id = ? AND (requests_agent_id IS NOT NULL OR inbox_archive = 1) ORDER BY inbox_archive, updated_at DESC', id), filed: filedLinks(id), hosts: projectHostViews(id), reports: reportSummary(id), consults: openConsultViews(id), dashboards: dashboardSummary(id), releases: releaseSummary(id), own_helm: isOwnHelm(getProject(id)?.path) } : null;
+    return state ? { ...state, ...firstLists(id, state.project.structure), coldDaysDefault: DEFAULT_COLD_DAYS, idleMinutesDefault: DEFAULT_IDLE_MINUTES, presence: presenceView(id), mode: modeView(id), attention: attention(id), docs: state.docs.map(docView), ...specState(id), specWork: specWorkState(id), handoff: handoffState(state.project), discussions: listDiscussions(id), request_holders: requestHolders(id), xthreads: crossLines(id), peer_threads: (get("SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND system_thread = 'peer' AND state != 'archived'", id)?.n as number) ?? 0, request_records: all('SELECT id, title, state, inbox_archive FROM tasks WHERE project_id = ? AND (requests_agent_id IS NOT NULL OR inbox_archive = 1 OR system_thread = \'helm\') ORDER BY inbox_archive, updated_at DESC', id), filed: filedLinks(id), hosts: projectHostViews(id), jobs: runningJobs(id), job_queue: projectQueue(id), reports: reportSummary(id), consults: openConsultViews(id), dashboards: dashboardSummary(id), releases: releaseSummary(id), own_helm: isOwnHelm(getProject(id)?.path) } : null;
   };
 
   /**
@@ -494,6 +567,13 @@ export function registerApi(app: FastifyInstance) {
     return modeView(id);
   });
 
+  // The GitHub line on Home (github.ts): cached 10 minutes per project; null with no repository or when gh fails.
+  const githubLines = lineCache((id: string) => {
+    const p = get('SELECT path, github_repo FROM projects WHERE id = ?', id);
+    return p ? fetchLine(p.path, p.github_repo) : Promise.resolve(null);
+  });
+  app.get('/api/projects/:id/github', async (req) => ({ line: await githubLines.get((req.params as any).id as string) }));
+
   app.patch('/api/projects/:id', async (req, reply) => {
     const id = (req.params as any).id as string;
     const project = getProject(id);
@@ -508,11 +588,15 @@ export function registerApi(app: FastifyInstance) {
     if (body.triage_minutes !== undefined && body.triage_minutes !== null && !(Number.isInteger(body.triage_minutes) && body.triage_minutes >= 1 && body.triage_minutes <= 240)) {
       return bad(reply, 'The director has 1 to 240 minutes to decide, or empty for the default.');
     }
+    if (body.github_repo !== undefined && body.github_repo !== null && body.github_repo !== '' && !parseGitHubRepo(String(body.github_repo))) {
+      return bad(reply, 'The GitHub repository is owner/name or its github.com address, or empty for the checkout\'s origin.');
+    }
     if (body.cold_days !== undefined && body.cold_days !== null && !(Number.isInteger(body.cold_days) && body.cold_days >= 1 && body.cold_days <= 365)) {
       return bad(reply, 'Cold after must be a whole number of days from 1 to 365, or empty for the default.');
     }
     tx(() => {
       if (body.cold_days !== undefined) run('UPDATE projects SET cold_days = ? WHERE id = ?', body.cold_days, id);
+      if (body.github_repo !== undefined) run('UPDATE projects SET github_repo = ? WHERE id = ?', parseGitHubRepo(body.github_repo ? String(body.github_repo) : null), id);
       if (body.session_idle_minutes !== undefined) run('UPDATE projects SET session_idle_minutes = ? WHERE id = ?', body.session_idle_minutes, id);
       if (body.permission_answerer !== undefined) run('UPDATE projects SET permission_answerer = ? WHERE id = ?', body.permission_answerer, id);
       if (body.triage_minutes !== undefined) run('UPDATE projects SET triage_minutes = ? WHERE id = ?', body.triage_minutes, id);
@@ -520,6 +604,7 @@ export function registerApi(app: FastifyInstance) {
         if (typeof body[key] === 'string' && body[key].trim()) run(`UPDATE projects SET ${key} = ? WHERE id = ?`, body[key].trim(), id);
       }
     });
+    if (body.github_repo !== undefined) githubLines.forget(id);
     if (typeof body.archived === 'boolean') {
       run('UPDATE projects SET archived = ? WHERE id = ?', body.archived ? 1 : 0, id);
       if (body.archived) {
@@ -971,18 +1056,25 @@ export function registerApi(app: FastifyInstance) {
   });
 
   // Tasks and the Spec: registered last so the sign-in hook above covers them.
+  registerPageApi(app, bad);
   registerTaskApi(app);
+  registerRecurringApi(app);
   registerToolboxApi(app);
   registerReportApi(app);
   registerSpecApi(app);
   registerSearchApi(app);
   registerKnowledgeApi(app);
+  registerGlossaryApi(app);
+  registerProjectToolsApi(app);
   registerDashboardApi(app);
   registerReleaseApi(app);
   // Public, without the session (see the guard above): release download links.
   registerDownloadRoutes(app);
   registerAttachmentApi(app);
+  registerSiteSubmit(app);
   registerAnnotationApi(app);
   registerIdeasApi(app);
+  registerMapApi(app);
   registerAccountsApi(app);
+  registerCodexApi(app);
 }

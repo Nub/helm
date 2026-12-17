@@ -1,3 +1,4 @@
+import { Fold } from './fold';
 import { useState } from 'react';
 import { api, useLive } from './api';
 import { when } from './time';
@@ -147,6 +148,7 @@ export function TelemetryPage() {
         <>
           <ResetLine data={data} project={project} allTime={allTime} setAllTime={setAllTime} />
           <FocusSection project={project} allTime={allTime} />
+          <Fold kind="telemetry:measures" title="Measures" openByDefault={false} note={data.metrics[0] ? `${data.metrics[0].label} ${valueText(data.metrics[0].key, data.metrics[0].value)}` : undefined}>
           <div className="telemetry-numbers">
             {data.metrics.map((m) => (
               <button key={m.key} type="button" className={`card telemetry-number ${m.key === metric ? 'on' : ''}`} aria-pressed={m.key === metric} onClick={() => setMetric(m.key)}>
@@ -179,7 +181,7 @@ export function TelemetryPage() {
           {data.ship && data.ship.median != null && (
             <p className="muted small telemetry-totals">
               Time to ship: median {shortDur(data.ship.median)}
-              {data.ship.shares && ` · queued ${data.ship.shares.queued}% · working ${data.ship.shares.working}% · waiting on you ${data.ship.shares.waitingYou}% · review ${data.ship.shares.review}%`}
+              {data.ship.shares && ` · queued ${data.ship.shares.queued}% · working ${data.ship.shares.working}% · waiting on you ${data.ship.shares.waitingYou}%${data.ship.shares.review ? ` · review ${data.ship.shares.review}%` : ''}`}
             </p>
           )}
 
@@ -193,15 +195,12 @@ export function TelemetryPage() {
           ) : (
             <Empty title={`No ${sel?.label.toLowerCase() ?? 'figures'} in the last ${period === 'day' ? '14 days' : '8 weeks'}`} />
           )}
+          </Fold>
 
           {data.deep.length > 0 && (
-            <div className="card telemetry-table">
+            <Fold kind="telemetry:deep" title="Tasks at Deep (Fable)" openByDefault={false} note={`${data.deep.length} task${data.deep.length === 1 ? '' : 's'}`}>
+            <div className="telemetry-table">
               <table>
-                <thead>
-                  <tr>
-                    <th>Tasks at Deep (Fable)</th>
-                  </tr>
-                </thead>
                 <tbody>
                   {data.deep.map((t) => (
                     <tr key={t.id}>
@@ -216,14 +215,16 @@ export function TelemetryPage() {
                 </tbody>
               </table>
             </div>
+            </Fold>
           )}
 
           {data.table.length > 0 && (
-            <div className="card telemetry-table">
+            <Fold kind="telemetry:slow" title="Slow or costly tasks" openByDefault={false} note={`${data.table.length} tasks`}>
+            <div className="telemetry-table">
               <table>
                 <thead>
                   <tr>
-                    <th>Slow or costly</th>
+                    <th>Task</th>
                     <th className="num">
                       <button className={`th-sort ${sortBy === 'work' ? 'on' : ''}`} onClick={() => setSortBy('work')} aria-pressed={sortBy === 'work'}>
                         Work
@@ -255,15 +256,17 @@ export function TelemetryPage() {
                 </tbody>
               </table>
             </div>
+            </Fold>
           )}
         </>
       )}
       {data?.slowItems && data.slowItems.length > 0 && (
-        <div className="card telemetry-table">
+        <Fold kind="telemetry:slowitems" title="What makes tasks slow" openByDefault={false} note={`${data.slowItems[0].label} ${cellDur(data.slowItems[0].ms)}`}>
+        <div className="telemetry-table">
           <table>
             <thead>
               <tr>
-                <th>What makes tasks slow</th>
+                <th>Cause</th>
                 <th className="num">Time</th>
                 <th className="num">Tasks</th>
               </tr>
@@ -282,6 +285,7 @@ export function TelemetryPage() {
             </tbody>
           </table>
         </div>
+        </Fold>
       )}
       <ReworkSection project={project} period={period} allTime={allTime} />
       <ActivitySection project={project} tier={tier} allTime={allTime} />
@@ -314,6 +318,8 @@ type Focus = {
   reset: { at: number } | null;
   lines: FocusLine[];
   weeks: { labels: string[]; work: number[]; queued: number[]; waitingYou: number[]; review: number[] };
+  wake?: { total: number; prevTotal: number; turns: number; prevTurns: number; lines: { cause: string; label: string; turns: number; tokens: number; prevTurns: number; prevTokens: number; share: number; lever: string | null }[] };
+  asks?: { sent: number; right: number; nothing: number; pending: number; pct: number | null; flagged: boolean };
 };
 
 /** More hours lost than the week before is worse. */
@@ -342,9 +348,7 @@ function FocusSection({ project, allTime }: { project: string; allTime: boolean 
   const anyWeek = !!weeks && [weeks.work, weeks.queued, weeks.waitingYou, weeks.review].some((s) => s.some((v) => v > 0));
   return (
     <>
-      <div className="section-head act-head">
-        <h2>Focus</h2>
-      </div>
+      <Fold kind="telemetry:focus" title="Focus" openByDefault={false} note={data ? (data.lines.length ? `${data.tasks} shipped · ${hours(data.shipMs)} to ship` : 'nothing shipped') : undefined}>
       {data && !data.lines.length && <Empty title="Nothing shipped in the last 7 days" />}
       {data && data.lines.length > 0 && (
         <>
@@ -381,6 +385,14 @@ function FocusSection({ project, allTime }: { project: string; allTime: boolean 
           <p className="muted small">Share of time to ship. Rework, command waits and model time are inside the work; empty slots are beside it.</p>
         </>
       )}
+      {data?.asks && data.asks.sent > 0 && (
+        <p className="muted small focus-sum">
+          "User must act" notes, last 7 days: {data.asks.sent} sent; {data.asks.right} followed by a request (right), {data.asks.nothing} by "nothing needed"
+          {data.asks.pending ? `, ${data.asks.pending} not answered yet` : ''}
+          {data.asks.pct != null && <>: {data.asks.pct}% right</>}
+          {data.asks.flagged && <span className="focus-lever"> Under half right: the detector wakes the director for nothing.</span>}
+        </p>
+      )}
       {weeks && anyWeek && (
         <div className="card telemetry-chart">
           <span className="muted small">Time to ship per week (h)</span>
@@ -393,13 +405,47 @@ function FocusSection({ project, allTime }: { project: string; allTime: boolean 
                 { name: 'Work', values: weeks.work },
                 { name: 'Queue', values: weeks.queued },
                 { name: 'Waiting on you', values: weeks.waitingYou },
-                { name: 'Review and checks', values: weeks.review },
+                // Reviews are gone (nothing is reviewed before it lands): the series shows only while its history has some.
+                ...(weeks.review.some((v) => v > 0) ? [{ name: 'Review and checks', values: weeks.review }] : []),
               ],
             }}
             table={false}
             width={480}
           />
         </div>
+      )}
+      </Fold>
+      {data?.wake && data.wake.turns > 0 && (
+        <Fold kind="telemetry:wake" title="Director wake-ups" openByDefault={false} note={`${data.wake.turns} turns · ${tokensText(data.wake.total)} tokens`}>
+          <p className="muted small focus-sum">
+            Director wake-ups by cause, last 7 days: {data.wake.turns} turns, {tokensText(data.wake.total)} tokens (the 7 days before: {data.wake.prevTurns} turns, {tokensText(data.wake.prevTotal)})
+          </p>
+          <div className="card focus-list">
+            {data.wake.lines
+              .filter((l) => l.turns > 0)
+              .slice(0, 8)
+              .map((l, i) => (
+                <ItemRow
+                  key={l.cause}
+                  title={l.label}
+                  end={
+                    <span className="focus-num">
+                      <b>{tokensText(l.tokens)}</b>
+                      <span className="muted small">{l.turns} turn{l.turns === 1 ? '' : 's'}</span>
+                    </span>
+                  }
+                  line={
+                    <>
+                      <span className="focus-meta">
+                        {l.share}% of the director's tokens · before: {tokensText(l.prevTokens)}, {l.prevTurns} turn{l.prevTurns === 1 ? '' : 's'}
+                      </span>
+                      {i === 0 && l.lever && <span className="focus-lever">{l.lever}</span>}
+                    </>
+                  }
+                />
+              ))}
+          </div>
+        </Fold>
       )}
     </>
   );
@@ -490,10 +536,7 @@ function ActivitySection({ project, tier, allTime }: { project: string; tier: st
   const { data } = useLive<{ projects: ProjectActivity[] }>(`/api/telemetry/activity?${q}`, (m) => m.type === 'projects');
   const [openWait, setOpenWait] = useState<Record<string, boolean>>({});
   return (
-    <>
-      <div className="section-head act-head">
-        <h2>What agents spend time on</h2>
-      </div>
+    <Fold kind="telemetry:activity" title="What agents spend time on" openByDefault={false} note={data?.projects[0]?.top[0] ? `Biggest: ${data.projects[0].top[0]}` : undefined}>
       <div className="telemetry-filters">
         <select value={who} onChange={(e) => setWho(e.target.value)} aria-label="Who">
           <option value="">Everyone</option>
@@ -567,7 +610,7 @@ function ActivitySection({ project, tier, allTime }: { project: string; tier: st
           <p className="muted small">Agent time over the last 7 days against the 7 before. Tokens by kind (in get_telemetry) are an estimate.</p>
         </div>
       ))}
-    </>
+    </Fold>
   );
 }
 
@@ -623,9 +666,7 @@ function ReworkSection({ project, period, allTime }: { project: string; period: 
   const span = period === 'day' ? 'today' : 'the last 7 days';
   return (
     <>
-      <div className="section-head act-head">
-        <h2>Rework</h2>
-      </div>
+      <Fold kind="telemetry:rework" title="Rework" openByDefault={false} note={data?.projects[0] ? `${data.projects[0].share == null ? '–' : data.projects[0].share + '%'} of work time ${span}` : undefined}>
       {data && !data.projects.length && <Empty title="No finished tasks in the period" />}
       {data?.projects.map((p) => (
         <div key={p.project_id} className="card act-project rework-card">
@@ -650,9 +691,8 @@ function ReworkSection({ project, period, allTime }: { project: string; period: 
           </p>
         </div>
       ))}
-      <div className="section-head act-head">
-        <h2>Repeats</h2>
-      </div>
+      </Fold>
+      <Fold kind="telemetry:repeats" title="Repeated errors" openByDefault={false} note={data ? `${data.projects.reduce((n, p) => n + p.repeats.length, 0)} errors hit two or more tasks` : undefined}>
       {data && !data.projects.some((p) => p.repeats.length) && <Empty title="No error hit two tasks" />}
       {data?.projects
         .filter((p) => p.repeats.length)
@@ -687,6 +727,7 @@ function ReworkSection({ project, period, allTime }: { project: string; period: 
             </table>
           </div>
         ))}
+      </Fold>
     </>
   );
 }

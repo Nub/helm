@@ -7,7 +7,7 @@ import { getSetting } from './settings.ts';
 import { isStopped } from './projectmode.ts';
 import { activeMs as activeTime, addTaskMessage, getTask, setTaskState, USER } from './tasks.ts';
 import { taskTimes } from './worktime.ts';
-import { taskTokens, taskWork, workTotal } from './usage.ts';
+import { taskTokens, taskWork, taskWorkTokens, workTotal } from './usage.ts';
 import { clockText } from './clock.ts';
 import { touchProject } from './store.ts';
 
@@ -151,15 +151,13 @@ export function doneCount(t: Row): number {
 
 /**
  * Median work tokens of the project's finished tasks of an importance, or null with too few. Counted as the allowance
- * is (usage.ts taskWork). Tasks recorded before the split (their tokens in full: a higher median, never a false flag)
- * count only while fewer than MEDIAN_MIN_SAMPLES finished tasks have it throughout.
+ * is (usage.ts taskWork). Tasks recorded before the split (only the mixed number) are left out (taskWorkTokens).
  */
 export function medianTokens(projectId: string, importance: number): number | null {
-  const ws = all("SELECT id FROM tasks WHERE project_id = ? AND kind = 'task' AND state = 'done' AND importance = ?", projectId, importance)
-    .map((r) => taskWork(r.id))
-    .filter((w) => workTotal(w) > 0);
-  const full = ws.filter((w) => w.full);
-  const xs = (full.length >= MEDIAN_MIN_SAMPLES ? full : ws).map(workTotal).sort((a, b) => a - b);
+  const xs = all("SELECT id FROM tasks WHERE project_id = ? AND kind = 'task' AND state = 'done' AND importance = ?", projectId, importance)
+    .map((r) => taskWorkTokens(r.id))
+    .filter((n): n is number => n != null)
+    .sort((a, b) => a - b);
   if (xs.length < MEDIAN_MIN_SAMPLES) return null;
   const mid = Math.floor(xs.length / 2);
   return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;

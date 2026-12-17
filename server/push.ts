@@ -3,7 +3,7 @@ import type { KeyObject } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR } from './config.ts';
-import { all, db, get, newId, now, run } from './db.ts';
+import { addColumn, all, db, get, newId, now, run } from './db.ts';
 import type { Row } from './db.ts';
 import { writeFileAtomic } from './safefs.ts';
 
@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
   last_error_at INTEGER
 );
 `);
+// Delivery receipts: every push carries an id (`pid`); the service worker acks it when the push event arrives and
+// again once the notification is shown (or showing it failed). A push service that accepts what never reaches the
+// device (Apple answers 201 for a subscription the phone no longer has) then shows as sent, not received.
+addColumn('push_subscriptions', 'last_pid', "TEXT NOT NULL DEFAULT ''");
+addColumn('push_subscriptions', 'last_received_at', 'INTEGER');
+addColumn('push_subscriptions', 'last_shown_at', 'INTEGER');
+addColumn('push_subscriptions', 'last_show_error', "TEXT NOT NULL DEFAULT ''");
 
 const b64u = (b: Buffer) => b.toString('base64url');
 const fromB64u = (s: string) => Buffer.from(s, 'base64url');
@@ -139,9 +146,16 @@ export function validEndpoint(endpoint: string): boolean {
   }
 }
 
-/** Add or refresh this device's subscription; an existing row (same endpoint, or `replaces`) keeps its label and switch. */
-export function saveSubscription(sub: SubscriptionInput, origin: string, userAgent: string, replaces?: string): Row {
-  const old = get('SELECT * FROM push_subscriptions WHERE endpoint = ?', sub.endpoint) ?? (replaces ? get('SELECT * FROM push_subscriptions WHERE endpoint = ?', replaces) : undefined);
+/**
+ * Add or refresh this device's subscription; an existing row (same endpoint, or `replaces`: the old endpoint, or
+ * `device`: the row id this device stored) keeps its label and switch and takes the new endpoint and keys.
+ */
+export function saveSubscription(sub: SubscriptionInput, origin: string, userAgent: string, replaces?: string, device?: string): Row {
+  const same = get('SELECT * FROM push_subscriptions WHERE endpoint = ?', sub.endpoint);
+  const prior = (replaces ? get('SELECT * FROM push_subscriptions WHERE endpoint = ?', replaces) : undefined) ?? (device ? get('SELECT * FROM push_subscriptions WHERE id = ?', device) : undefined);
+  // The device's own row wins over another row that already holds the new endpoint (that one is a duplicate).
+  if (same && prior && same.id !== prior.id) run('DELETE FROM push_subscriptions WHERE id = ?', same.id);
+  const old = prior ?? same;
   if (old) {
     run('UPDATE push_subscriptions SET endpoint = ?, p256dh = ?, auth = ?, origin = ?, user_agent = ?, last_error = \'\', last_error_at = NULL WHERE id = ?', sub.endpoint, sub.keys.p256dh, sub.keys.auth, origin || old.origin, userAgent || old.user_agent, old.id);
     return get('SELECT * FROM push_subscriptions WHERE id = ?', old.id)!;
@@ -165,7 +179,23 @@ export function subscriptionView(r: Row): Row {
   return {
     id: r.id, label: r.label, origin: r.origin, enabled: !!r.enabled, service, created_at: r.created_at,
     last_success_at: r.last_success_at, last_error: r.last_error, last_error_at: r.last_error_at,
+    last_received_at: r.last_received_at ?? null, last_shown_at: r.last_shown_at ?? null, last_show_error: r.last_show_error ?? '',
+    // The last push carried a receipt id: only then does a missing receipt mean anything.
+    receipts: !!r.last_pid,
   };
+}
+
+/** The service worker's receipt for a push: `received` when the event arrives, `shown` or `failed` after. */
+export function notePushAck(pid: string, stage: string, error = ''): boolean {
+  const id = pid.split('.')[0];
+  const row = id ? get('SELECT id FROM push_subscriptions WHERE id = ?', id) : undefined;
+  if (!row) return false;
+  const t = now();
+  if (stage === 'received') run('UPDATE push_subscriptions SET last_received_at = ? WHERE id = ?', t, id);
+  else if (stage === 'shown') run("UPDATE push_subscriptions SET last_received_at = COALESCE(MAX(last_received_at, ?), ?), last_shown_at = ?, last_show_error = '' WHERE id = ?", t, t, t, id);
+  else if (stage === 'failed') run('UPDATE push_subscriptions SET last_received_at = ?, last_show_error = ? WHERE id = ?', t, error.slice(0, 300) || 'failed', id);
+  else return false;
+  return true;
 }
 
 // ---------- sending ----------
@@ -187,6 +217,8 @@ export const RETRY_WAITS = [2000, 10000];
 /** Send one push to one subscription row. Never throws; records the outcome on the row; deletes it if gone. */
 export async function sendPush(sub: Row, payload: unknown, opts: PushOptions = {}, waits = RETRY_WAITS): Promise<SendResult> {
   let result: SendResult = { ok: false, status: 0, error: 'not sent', gone: false };
+  const pid = `${sub.id}.${randomBytes(6).toString('base64url')}`;
+  if (payload && typeof payload === 'object') payload = { ...payload, pid };
   for (let attempt = 0; attempt <= waits.length; attempt++) {
     result = await sendOnce(sub, payload, opts);
     if (result.ok || result.gone) break;
@@ -194,7 +226,7 @@ export async function sendPush(sub: Row, payload: unknown, opts: PushOptions = {
     if (!retryable || attempt === waits.length) break;
     await sleep((result as any).retryAfter ?? waits[attempt]);
   }
-  if (result.ok) run("UPDATE push_subscriptions SET last_success_at = ?, last_error = '', last_error_at = NULL WHERE id = ?", now(), sub.id);
+  if (result.ok) run("UPDATE push_subscriptions SET last_success_at = ?, last_pid = ?, last_error = '', last_error_at = NULL WHERE id = ?", now(), pid, sub.id);
   else if (result.gone) run('DELETE FROM push_subscriptions WHERE id = ?', sub.id);
   else run('UPDATE push_subscriptions SET last_error = ?, last_error_at = ? WHERE id = ?', result.error.slice(0, 300), now(), sub.id);
   return result;

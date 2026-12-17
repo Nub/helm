@@ -53,8 +53,10 @@ export const liveUpdateEnabled = () => !!LIVE.repo;
  * read and write the live server's update state.
  */
 export function liveWritable(): boolean {
-  return process.env.NODE_ENV !== 'test' && liveOwned();
+  return (process.env.NODE_ENV !== 'test' || testWrites) && liveOwned();
 }
+/** Tests only (_internal.allowTestWrites): write the scratch LIVE.dir, which must still be inside the scratch HELM_DATA. */
+let testWrites = false;
 
 /** LIVE.dir is inside this server's HELM_DATA: its update state is this server's own (reading it is then fine). */
 export function liveOwned(): boolean {
@@ -156,11 +158,60 @@ export function inProgress(s: UpdateStatus | null): boolean {
  * Waits up to 20 s for it to end. Returns an error when it does not.
  */
 let unitCheck = (unit: string) => unitRunning(unit);
+let startUnit = async (unit: string) => {
+  await exec('systemctl', [...(LIVE.userScope ? ['--user'] : []), 'start', '--no-block', unit], { timeout: 15_000 });
+};
 /** Tests: stand in for systemctl. */
 export const _internal = {
   setUnitCheck: (fn: (unit: string) => Promise<boolean>) => (unitCheck = fn),
+  setStartUnit: (fn: (unit: string) => Promise<void>) => (startUnit = fn),
+  allowTestWrites: (on: boolean) => (testWrites = on),
+  setTailPoll: (ms: number, tries: number) => ((tailPollMs = ms), (tailTries = tries)),
   endWaitingRun,
 };
+
+/** Any of the units that run an update, rollback, agent restart or adopt is starting, running or stopping. */
+async function anyUnitRunning(): Promise<boolean> {
+  for (const u of [LIVE.updateUnit, LIVE.rollbackUnit, LIVE.restartUnit, LIVE.adoptUnit]) if (await unitCheck(u)) return true;
+  return false;
+}
+
+/** An in-progress status this old with no unit running is left over: its run never started or died. */
+const ORPHAN_MS = 60 * 1000;
+/**
+ * The status says a run is in progress, but none of the units runs and it has said nothing for a minute: a request
+ * lost (started while the previous run was still exiting, which does nothing) or a run that was killed.
+ */
+export async function orphaned(s: UpdateStatus | null): Promise<boolean> {
+  return inProgress(s) && Date.now() - s!.updatedAt > ORPHAN_MS && !(await anyUnitRunning());
+}
+
+let tailPollMs = 2000;
+/** The previous run's tail (garbage collection, up to 30 min in nix/live-update.sh) plus a margin. */
+let tailTries = 1100;
+/**
+ * Start the unit for request `s` once the previous run has exited: starting a unit that is still exiting does
+ * nothing. Gives up (the request fails) if it has not exited in about 35 minutes, or when the request was replaced.
+ */
+async function startWhenIdle(s: UpdateStatus, unit: string): Promise<string | null> {
+  for (let i = 0; await anyUnitRunning(); i++) {
+    if (i >= tailTries) {
+      const message = 'The previous update did not finish in time; this one was not started. Press Update again.';
+      if (readStatus()?.id === s.id) writeStatus({ ...s, stage: 'failed', message, updatedAt: Date.now() });
+      return message;
+    }
+    await new Promise((r) => setTimeout(r, tailPollMs));
+  }
+  if (readStatus()?.id !== s.id) return null;
+  try {
+    await startUnit(unit);
+  } catch (err: any) {
+    const message = `systemctl start ${unit} failed: ${String(err?.stderr || err?.message || err).trim().slice(0, 400)}`;
+    writeStatus({ ...s, stage: 'failed', message, updatedAt: Date.now() });
+    return message;
+  }
+  return null;
+}
 
 /** The unit is starting, running or stopping (a oneshot run is "activating" while it runs). */
 async function unitRunning(unit: string): Promise<boolean> {
@@ -287,7 +338,10 @@ export async function versionInfo(runner: RunnerView) {
   const working = all(
     "SELECT agents.project_id FROM agents JOIN projects ON projects.id = agents.project_id WHERE agents.status IN ('working', 'waiting') AND projects.archived = 0",
   );
-  const status = readStatus();
+  const found = readStatus();
+  // Left over (no unit runs it): a lost request is shown as not started, a dead run as stopped. Update is offered.
+  const lost = await orphaned(found);
+  const status = lost && found!.stage !== 'requested' ? { ...found!, stage: 'failed', message: 'Stopped without finishing: its service is no longer running.' } : found;
   return {
     running: VERSION,
     liveUpdate: liveUpdateEnabled() ? { ref: LIVE.ref, repo: LIVE.repo } : null,
@@ -296,7 +350,7 @@ export async function versionInfo(runner: RunnerView) {
     behind: available?.behind ?? 0,
     error,
     status,
-    busy: inProgress(status),
+    busy: !lost && inProgress(status),
     previous: previousRev(split),
     working: { agents: working.length, projects: new Set(working.map((w) => w.project_id)).size },
     /**
@@ -406,7 +460,9 @@ export async function restartAgents(): Promise<string | null> {
 export async function startLiveUpdate(kind: 'update' | 'rollback'): Promise<string | null> {
   if (!liveUpdateEnabled()) return 'Live update is not enabled (services.helm.liveUpdate).';
   if (!liveWritable()) return `This server's live update directory (${LIVE.dir}) is not inside its data directory (${DATA_DIR}): it would act on another Helm's update. Unset the HELM_LIVE_UPDATE_ variables.`;
-  const waiting = readStatus();
+  const found = readStatus();
+  // A lost request or a dead run blocks nothing: it is replaced.
+  const waiting = (await orphaned(found)) ? null : found;
   if (inProgress(waiting) && waiting!.stage !== 'waiting') return 'An update is already running.';
   if (inProgress(waiting) && waiting!.kind === 'adopt') {
     return 'Helm is switching to a runner and a web service once no agent is mid-turn. Update and Roll back are available once it has (or press Restart agents now).';
@@ -437,14 +493,12 @@ export async function startLiveUpdate(kind: 'update' | 'rollback'): Promise<stri
   };
   writeStatus(s);
   const unit = kind === 'update' ? LIVE.updateUnit : LIVE.rollbackUnit;
-  try {
-    await exec('systemctl', [...(LIVE.userScope ? ['--user'] : []), 'start', '--no-block', unit], { timeout: 15_000 });
-  } catch (err: any) {
-    const message = `systemctl start ${unit} failed: ${String(err?.stderr || err?.message || err).trim().slice(0, 400)}`;
-    writeStatus({ ...s, stage: 'failed', message, updatedAt: Date.now() });
-    return message;
+  // The previous run may still be exiting (garbage collection after "healthy"): start this one once it has.
+  if (await anyUnitRunning()) {
+    void startWhenIdle(s, unit);
+    return null;
   }
-  return null;
+  return startWhenIdle(s, unit);
 }
 
 // ---------- agents interrupted by a planned update ----------

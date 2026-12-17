@@ -5,6 +5,7 @@ import { withBusy } from './busy.ts';
 import { clockText } from './clock.ts';
 import { notify } from './notify.ts';
 import { interruptAgent, rootAgent, sendToAgent } from './agents.ts';
+import { stopProjectToolRuns } from './projecttoolsrun.ts';
 
 /**
  * A project's mode: whether Helm lets work start in it. Only the user changes it (the API); agents are told and the
@@ -180,6 +181,8 @@ export async function stopAll(projectId: string, rawNote = ''): Promise<string |
   setMode(projectId, 'stopped', note, { prev, prev_since: p.mode_since ?? null, prev_note: p.mode_note ?? '', prev_data: dataOf(p), interrupted: agents.map(agentLine) });
   addJournal(projectId, null, 'decision', 'You stopped all work', `${agents.length ? `Interrupted: ${agents.map((a) => a.name).join(', ')}.` : 'No agent was working.'}${note ? `\n\nNote: ${note}` : ''}`);
   for (const a of agents) await hooks?.interrupt(a.id).catch((err) => console.error(`Could not interrupt ${a.name}:`, err));
+  // Helm's own jobs (tool runs, baselines) outlive an agent's stop, but not the user stopping the project.
+  stopProjectToolRuns(projectId);
   return null;
 }
 
@@ -387,7 +390,7 @@ export function modeRules(projectId: string, manager: boolean, root: boolean): s
   return [
     `# The project is finishing up`,
     `The user set the project to Finish up${since(p)}${note}, to test, evaluate or release a stable state. Finish what is running and start nothing new:`,
-    `- Tasks already Active continue to completion: their builders finish them. Answer their questions, review what is marked for review, and settle any task left with nobody on it (done with a status summary, or paused with the reason).`,
+    `- Tasks already Active continue to completion: their builders finish them. Answer their questions and settle any task left with nobody on it (done with a status summary, or paused with the reason).`,
     `- Start nothing new. Helm starts no builder for Scheduled work, and refuses moving a task to Scheduled or Active and creating tasks other than Planning proposals (create_task state planning).`,
     `- Reports are still triaged, but into Planning tasks or needs-input, never started. New ideas and findings become Planning proposals for later.`,
     `- When nothing is Active and no agent is working, Helm marks the project at rest, tells the user, and asks you for a short close-out.${ask}`,
@@ -466,21 +469,23 @@ export type ToolCategory = 'read' | 'record' | 'tasks' | 'start' | 'message' | '
 export const TOOL_CATEGORIES: Record<string, ToolCategory> = {
   // read
   list_docs: 'read', list_attachments: 'read', list_tasks: 'read', find: 'read', list_hosts: 'read', read_knowledge: 'read', list_disk: 'read',
-  list_importance: 'read', list_discussions: 'read', list_reports: 'read', get_report: 'read', list_toolbox: 'read', list_agents: 'read',
-  search_helm: 'read', list_progress: 'read', get_telemetry: 'read', list_watches: 'read',
+  list_importance: 'read', list_terms: 'read', list_discussions: 'read', list_reports: 'read', get_report: 'read', list_toolbox: 'read', list_agents: 'read',
+  search_helm: 'read', list_progress: 'read', get_telemetry: 'read', list_watches: 'read', list_recurring: 'read', read_thread: 'read', read_preview: 'read',
   // record
   worklist_set: 'record', worklist_update: 'record', report_status: 'record', post_preview: 'record', ask_user: 'record', withdraw_request: 'record', register_artifacts: 'record',
-  log_journal: 'record', complete_task: 'record', release_host: 'record', note_knowledge: 'record', edit_knowledge: 'record', ask_manager: 'record',
-  request_review: 'record', clean_artifacts: 'record', attach_reference: 'record', set_doc: 'record', propose_doc_edit: 'record', retag: 'record',
-  set_section: 'record', set_importance: 'record', task_post: 'record', pin: 'record', create_discussion: 'record', file_exchange: 'record',
+  log_journal: 'record', complete_task: 'record', release_host: 'record', note_knowledge: 'record', note_discovery: 'record', edit_knowledge: 'record', ask_manager: 'record',
+  clean_artifacts: 'record', attach_reference: 'record', set_doc: 'record', propose_doc_edit: 'record', retag: 'record',
+  set_section: 'record', set_term: 'record', propose_term: 'record', set_importance: 'record', task_post: 'record', pin: 'record', create_discussion: 'record', file_exchange: 'record',
   update_discussion: 'record', update_report: 'record', set_phase: 'record', set_summary: 'record', summarize_session: 'record', propose_tool: 'record',
-  affects_ack: 'record', set_checks: 'record', set_watch: 'record', run_checks: 'work',
+  affects_ack: 'record', set_checks: 'record', set_baseline: 'record', set_rule: 'record', get_baseline: 'work', set_watch: 'record', set_recurring: 'record', run_checks: 'work',
   // close_agent ends work; its task_state is never Active (and the state rule in tasks.ts covers it anyway).
   close_agent: 'record',
+  // A fresh session for the same work (contextsave.ts): nothing new starts.
+  fresh_context: 'record',
   // tasks
   create_task: 'tasks', update_task: 'tasks', convert: 'tasks', replan_task: 'tasks',
   // Merging and recording what stays apart change no task's state toward running (merge.ts).
-  merge_tasks: 'record', keep_apart: 'record', propose_consolidation: 'record', post_spec_findings: 'record', propose_spec_entries: 'record',
+  merge_tasks: 'record', keep_apart: 'record', propose_consolidation: 'record', post_spec_findings: 'record', propose_spec_entries: 'record', start_spec_shrink: 'record',
   // start, message, host
   message_agent: 'message', message_project: 'message', decide_permission: 'message', claim_host: 'host', host_workspace: 'host', host_workspace_end: 'host',
   // dashboards (dashtools.ts)
@@ -490,6 +495,10 @@ export const TOOL_CATEGORIES: Record<string, ToolCategory> = {
   finish_release: 'work', fail_release: 'record', mark_published: 'record', report_test_build: 'work', make_test_build: 'work',
   // the Ideas board (ideastools.ts)
   list_ideas: 'read', add_idea: 'record',
+  // hosted sites (sitetools.ts)
+  publish_site: 'record',
+  // the project's tools (projecttoolstools.ts): a run files a Scheduled task (Waiting while the project holds new work)
+  list_project_tools: 'read', set_project_tool: 'record', run_project_tool: 'work',
 };
 export function toolCategory(name: string): ToolCategory {
   return TOOL_CATEGORIES[name] ?? (/^(list|get|read|find|search)(_|$)/.test(name) ? 'read' : 'act');
@@ -550,6 +559,8 @@ export function toolRefusal(projectId: string, name: string, input: Row = {}, ag
   const mode = modeOf(projectId);
   if (mode === 'running') return null;
   if (mode === 'queue_only') {
+    // A tool run files a Scheduled task: the same.
+    if (name === 'run_project_tool') return userAskedFor(agentId) ? null : refused(projectId, QUEUE_ONLY_WHY);
     // A new task lined up or started by the director: only when the user's own message in this turn asked for it.
     if (toolCategory(name) !== 'tasks' || name === 'update_task') return null;
     const state = name === 'convert' ? (input.to === 'task' ? input.state ?? 'planning' : null) : input.state;

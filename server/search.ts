@@ -20,7 +20,7 @@ function excerpt(text: string, terms: string[], width = 260, lead = 80): string 
   return `${start > 0 ? '…' : ''}${s}${start + width < text.length ? '…' : ''}`;
 }
 
-export function searchHelm(query: string, limit = 30): string {
+export function searchHelm(query: string, limit = 30, qvec?: Float32Array | null): string {
   const terms = query.toLowerCase().split(/\s+/).map((t) => t.replace(/[%_]/g, '')).filter((t) => t.length > 1).slice(0, 8);
   if (!terms.length) return 'Give at least one search word of two or more letters.';
   const likes = (cols: string[]) => terms.map(() => `(${cols.map((c) => `LOWER(${c}) LIKE ?`).join(' OR ')})`).join(' AND ');
@@ -29,7 +29,7 @@ export function searchHelm(query: string, limit = 30): string {
   // Ranked (the same index and ranking as find and the Home search), over every project, archived ones included: one
   // hit per item, best first, the excerpt around what matched (a thread message, a final report or error).
   if (rankedSearchOn(null) && searchIndexReady()) {
-    const found = searchItems(null, query, { cap: 200, archived: true, mark: Math.min(limit, 60) });
+    const found = searchItems(null, query, { cap: 200, archived: true, mark: Math.min(limit, 60), qvec });
     if (lastSearchMode === 'ranked') {
       if (!found.length) return `Nothing found for "${query}".`;
       const shown = found.slice(0, Math.min(limit, 60));
@@ -73,7 +73,7 @@ export function searchHelm(query: string, limit = 30): string {
 // dashboard's Home (searchapi.ts). One hit per item, each with the reference ([[id]]) the dashboard shows as a link.
 // Ranking (rankHits): every word in the title first, then some of them in the title, then the rest; newest first in each.
 
-export const FIND_KINDS = ['task', 'discussion', 'doc', 'chat', 'preview', 'report', 'agent', 'journal', 'knowledge', 'dashboard', 'history'] as const;
+export const FIND_KINDS = ['task', 'discussion', 'doc', 'chat', 'preview', 'report', 'agent', 'journal', 'knowledge', 'term', 'tool', 'dashboard', 'history'] as const;
 /** History (agents' full transcripts, history.ts) is ranked below every other kind: at most this many in a mixed list. */
 const HISTORY_IN_MIX = 10;
 export type FindKind = (typeof FIND_KINDS)[number];
@@ -149,7 +149,7 @@ function historyItems(projectId: string | null, query: string, cap: number, agen
 }
 
 /** `mark`: how many hits of each kind get their matched text marked (the ones a caller shows); default all. */
-export function searchItems(projectId: string | null, query: string, opts: { kind?: FindKind; cap?: number; archived?: boolean; agentId?: string; mark?: number } = {}): Found[] {
+export function searchItems(projectId: string | null, query: string, opts: { kind?: FindKind; cap?: number; archived?: boolean; agentId?: string; mark?: number; qvec?: Float32Array | null } = {}): Found[] {
   const terms = searchWords(query);
   if (!terms.length) return [];
   const { kind } = opts;
@@ -161,7 +161,7 @@ export function searchItems(projectId: string | null, query: string, opts: { kin
   }
   // Ranked when the project wants it and the index is built; word matching otherwise, or if the index fails.
   if (rankedSearchOn(projectId) && searchIndexReady()) {
-    const ranked = rankedItems(projectId, query, { kind, cap, archived: opts.archived, mark: opts.mark });
+    const ranked = rankedItems(projectId, query, { kind, cap, archived: opts.archived, mark: opts.mark, qvec: opts.qvec });
     if (ranked) {
       lastSearchMode = 'ranked';
       // History comes after everything else, a few of it.
@@ -182,10 +182,10 @@ export function searchItems(projectId: string | null, query: string, opts: { kin
 
   if (want('task') || want('discussion')) {
     const kinds = [want('task') && "'task'", want('discussion') && "'discussion'"].filter(Boolean).join(',');
-    const thread = ' OR EXISTS (SELECT 1 FROM task_messages m WHERE m.task_id = tasks.id AND LOWER(m.body) LIKE ?)';
+    const thread = ' OR EXISTS (SELECT 1 FROM task_messages m WHERE m.task_id = tasks.id AND LOWER(m.body) LIKE ?) OR EXISTS (SELECT 1 FROM task_discoveries d WHERE d.task_id = tasks.id AND LOWER(d.text) LIKE ?)';
     const rows = all(
       `SELECT id, project_id, kind, title, state, updated_at, description, status_summary, conclusion FROM tasks WHERE ${scope} AND kind IN (${kinds}) AND requests_agent_id IS NULL AND inbox_archive = 0 AND ${where(['title', 'description', 'status_summary', 'conclusion'], thread)} ORDER BY updated_at DESC LIMIT ${cap * 2}`,
-      ...pid, ...terms.flatMap((t) => Array(5).fill(`%${t}%`)),
+      ...pid, ...terms.flatMap((t) => Array(6).fill(`%${t}%`)),
     );
     const count = { task: 0, discussion: 0 };
     for (const r of rows) {
@@ -196,6 +196,10 @@ export function searchItems(projectId: string | null, query: string, opts: { kin
         // The match is in the thread: show the newest message that has a term.
         const m = get(`SELECT body FROM task_messages WHERE task_id = ? AND (${terms.map(() => 'LOWER(body) LIKE ?').join(' OR ')}) ORDER BY id DESC LIMIT 1`, r.id, ...terms.map((t) => `%${t}%`));
         if (m) text = `${r.title}\n${m.body}`;
+        else {
+          const d = get(`SELECT text FROM task_discoveries WHERE task_id = ? AND (${terms.map(() => 'LOWER(text) LIKE ?').join(' OR ')}) ORDER BY id DESC LIMIT 1`, r.id, ...terms.map((t) => `%${t}%`));
+          if (d) text = `${r.title}\n${d.text}`;
+        }
       }
       push(k, r, r.id, r.id, r.title, r.state, r.updated_at, text);
     }
@@ -243,6 +247,14 @@ export function searchItems(projectId: string | null, query: string, opts: { kin
     for (const r of all(`SELECT id, project_id, topic, title, body, updated_at FROM knowledge_notes WHERE ${scope} AND ${where(['title', 'body', 'topic', 'paths'])} ORDER BY updated_at DESC LIMIT ${cap}`, ...pid, ...params(4)))
       push('knowledge', r, r.id, 'page:knowledge', r.title, r.topic, r.updated_at, `${r.title}\n${r.body}`);
   }
+  if (want('term')) {
+    for (const r of all(`SELECT id, project_id, name, meaning, acronym, aliases, proposed, updated_at FROM terms WHERE ${scope} AND ${where(['name', 'meaning', 'acronym', 'aliases'])} ORDER BY updated_at DESC LIMIT ${cap}`, ...pid, ...params(4)))
+      push('term', r, r.id, r.id, r.name, r.proposed ? 'proposed' : r.acronym, r.updated_at, `${r.name}\n${r.meaning}`);
+  }
+  if (want('tool')) {
+    for (const r of all(`SELECT id, project_id, name, purpose, when_to_use, kind, updated_at FROM project_tools WHERE ${scope} AND ${where(['name', 'purpose', 'when_to_use', 'command', 'steps', 'produces'])} ORDER BY updated_at DESC LIMIT ${cap}`, ...pid, ...params(6)))
+      push('tool', r, r.id, r.id, r.name, r.kind, r.updated_at, `${r.name}\n${r.when_to_use}\n${r.purpose}`);
+  }
   if (want('dashboard')) {
     // Dashboards by title and description; tiles by title, caption and recipe. Both link to the Dashboards page.
     for (const r of all(`SELECT id, project_id, title, state, updated_at, description FROM dashboards WHERE ${scope} AND ${where(['title', 'description'])} ORDER BY updated_at DESC LIMIT ${cap}`, ...pid, ...params(2)))
@@ -253,9 +265,9 @@ export function searchItems(projectId: string | null, query: string, opts: { kin
   return rankHits(out);
 }
 
-export function findInProject(projectId: string, query: string, kind?: FindKind, limit = 15, agentId?: string): Found[] {
+export function findInProject(projectId: string, query: string, kind?: FindKind, limit = 15, agentId?: string, qvec?: Float32Array | null): Found[] {
   const n = Math.max(1, Math.min(limit, 50));
-  return searchItems(projectId, query, { kind, agentId, mark: n }).slice(0, n);
+  return searchItems(projectId, query, { kind, agentId, mark: n, qvec }).slice(0, n);
 }
 
 /**
@@ -280,13 +292,28 @@ export function matchLine(text: string, title: string, terms: string[], width = 
 }
 
 /** Plain text for the find tool. */
-export function renderFind(projectId: string, query: string, kind?: FindKind, limit?: number, agentId?: string): string {
+export function renderFind(projectId: string, query: string, kind?: FindKind, limit?: number, agentId?: string, qvec?: Float32Array | null): string {
   if (!searchWords(query).length) return 'Give at least one search word of two or more letters.';
-  const hits = findInProject(projectId, query, kind, limit, agentId);
+  let hits = findInProject(projectId, query, kind, limit, agentId, qvec);
+  let close = false;
+  const words = searchWords(query);
+  if (!hits.length && words.length > 1) {
+    // Nothing has every word: retry with each word left out in turn and keep the best of those, as close matches.
+    const seen = new Set<string>();
+    const more: Found[] = [];
+    for (let i = 0; i < words.length; i++) {
+      for (const h of findInProject(projectId, words.filter((_, j) => j !== i).join(' '), kind, limit, agentId)) {
+        const key = `${h.kind}:${h.ref || h.title}:${h.ts}`;
+        if (!seen.has(key)) { seen.add(key); more.push(h); }
+      }
+    }
+    hits = rankHits(more).slice(0, Math.max(1, Math.min(limit ?? 15, 50)));
+    close = hits.length > 0;
+  }
   if (!hits.length) return `Nothing on this project matches "${query}"${kind ? ` (${kind})` : ''}. Try other words, or fewer.`;
   const terms = searchWords(query);
   return [
-    `${hits.length} match${hits.length === 1 ? '' : 'es'} for "${query}". Write the reference (the [[...]] part) in your reply; Helm shows it as a link with the item's title.`,
+    `${close ? `Nothing has every word; ${hits.length} close match${hits.length === 1 ? '' : 'es'} (most words)` : `${hits.length} match${hits.length === 1 ? '' : 'es'}`} for "${query}". Write the reference (the [[...]] part) in your reply; Helm shows it as a link with the item's title.`,
     ...hits.map((h) => `- ${h.ref ? `${h.ref} ` : ''}${h.kind}${h.state ? ` · ${h.state}` : ''} · ${dateText(h.ts)} · ${h.title}\n  ${h.hl ? unmark(markedExcerpt(h.hl.text, 160)) : excerpt(h.text, terms, 160)}`),
   ].join('\n');
 }

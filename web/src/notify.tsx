@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, useLive } from './api';
 import { InstallGuide, isIos, standalone } from './install';
-import { Icon, ago, useAction } from './ui';
+import { Icon, ago, href, useAction } from './ui';
 import { hhmm } from './time';
 
 /**
@@ -30,6 +30,11 @@ export type Device = {
   last_success_at: number | null;
   last_error: string;
   last_error_at: number | null;
+  /** Receipts from the service worker: the last push that reached the device, was shown, or failed to show. */
+  last_received_at: number | null;
+  last_shown_at: number | null;
+  last_show_error: string;
+  receipts: boolean;
 };
 type PushInfo = { publicKey: string; devices: Device[]; settings: NotifySettings };
 
@@ -99,7 +104,7 @@ export function startPush() {
       if (!('PushManager' in window) || Notification.permission !== 'granted') return;
       const sub = await reg.pushManager.getSubscription();
       if (!sub) return setDeviceId(null);
-      const r = await api<{ id: string | null }>('/api/push/subscriptions', { body: { subscription: sub.toJSON(), origin: location.origin, refresh: true } });
+      const r = await api<{ id: string | null }>('/api/push/subscriptions', { body: { subscription: sub.toJSON(), origin: location.origin, refresh: true, device: deviceId ?? undefined } });
       // Unknown: removed from the list, or a replacement the service worker could not report (signed out at the
       // time). Either way this device shows Enable again; the browser's subscription is reused by it.
       setDeviceId(r.id);
@@ -192,9 +197,11 @@ function startPendingOpen() {
 
 /**
  * From a tap: ask permission first (iOS allows the prompt only directly from a user gesture), then subscribe,
- * save, and send a test. Returns an error message, or null.
+ * save, and send a test. Returns an error message, or null. `fresh`: drop this browser's subscription and make a new
+ * one (new endpoint and keys), for a device whose pushes are accepted by the push service but never arrive; this
+ * device's row takes the new one, keeping its name and switch.
  */
-export async function enablePush(publicKey: string): Promise<string | null> {
+export async function enablePush(publicKey: string, fresh = false): Promise<string | null> {
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') return permission === 'denied' ? 'denied' : 'Notifications were not allowed.';
   const reg = await navigator.serviceWorker.ready;
@@ -202,12 +209,13 @@ export async function enablePush(publicKey: string): Promise<string | null> {
   // A subscription made with another key (an old data directory) cannot be used: start again.
   const key = fromB64u(publicKey);
   const current = sub?.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
-  if (sub && current && (current.length !== key.length || current.some((b, i) => b !== key[i]))) {
-    await sub.unsubscribe();
+  const replaces = sub?.endpoint;
+  if (sub && (fresh || (current && (current.length !== key.length || current.some((b, i) => b !== key[i]))))) {
+    await sub.unsubscribe().catch(() => false);
     sub = null;
   }
   if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
-  const r = await api<{ id: string }>('/api/push/subscriptions', { body: { subscription: sub.toJSON(), origin: location.origin } });
+  const r = await api<{ id: string }>('/api/push/subscriptions', { body: { subscription: sub.toJSON(), origin: location.origin, replaces, device: deviceId ?? undefined } });
   setDeviceId(r.id);
   await api(`/api/push/subscriptions/${r.id}/test`, { method: 'POST' });
   return null;
@@ -275,63 +283,9 @@ export function useAppBadge(count: number) {
 
 // ---------- UI ----------
 
-const DISMISSED = 'helm-notify-card-dismissed';
-
-/** On the project list, once: offer notifications where they can be turned on right here. */
-export function NotificationsCard() {
-  const id = useDeviceId();
-  const { data } = useLive<PushInfo>('/api/push', () => false);
-  const [hidden, setHidden] = useState(() => {
-    try {
-      return localStorage.getItem(DISMISSED) === '1';
-    } catch {
-      return false;
-    }
-  });
-  const { busy, error, run } = useAction();
-  const [denied, setDenied] = useState(false);
-  const support = pushSupport();
-  const on = !!id && !!data?.devices.some((d) => d.id === id);
-  if (hidden || on || support !== 'ok' || !data) return null;
-  const dismiss = () => {
-    try {
-      localStorage.setItem(DISMISSED, '1');
-    } catch {}
-    setHidden(true);
-  };
-  return (
-    <div className="card install-entry install-home notify-card">
-      <span className="notify-glyph" aria-hidden="true">
-        <Icon name="bell" size={20} />
-      </span>
-      <span className="install-text">
-        <strong>Get notified on this device</strong>
-        <span className="muted small">{denied ? 'Notifications are blocked for Helm here. Allow them in the browser’s or the system’s settings, then try again.' : 'When something needs you or a task finishes.'}</span>
-        {error && <span className="error-text small">{error}</span>}
-      </span>
-      <button
-        className="btn small primary"
-        disabled={busy}
-        onClick={() =>
-          run(async () => {
-            const e = await enablePush(data.publicKey);
-            if (e === 'denied') setDenied(true);
-            else if (e) throw new Error(e);
-          })
-        }
-      >
-        Enable notifications
-      </button>
-      <button className="icon-btn install-dismiss" onClick={dismiss} aria-label="Hide this for good" title="Hide this">
-        <Icon name="close" size={16} />
-      </button>
-    </div>
-  );
-}
-
-/** Setup → Notifications: this device, every device, what is sent, and (inside a project) this project's switches. */
-export function NotificationsSetup({ projectId, projectName }: { projectId?: string; projectName?: string }) {
-  const { data, reload } = useLive<PushInfo>('/api/push', () => false);
+/** The Helm page's Notifications: this device, every device and what is sent. */
+export function NotificationsSetup() {
+  const { data, reload } = useLive<PushInfo>('/api/push', (m) => m.type === 'push');
   const id = useDeviceId();
   const [guide, setGuide] = useState(false);
   const [settings, setSettings] = useState<NotifySettings | null>(null);
@@ -351,13 +305,10 @@ export function NotificationsSetup({ projectId, projectName }: { projectId?: str
       setSettings(r.settings);
     });
   };
-  const project = projectId ? settings.projects[projectId] ?? {} : null;
-  const setProject = (p: { off?: boolean; kinds?: Partial<Record<NotifyKind, boolean>> }) => save({ ...settings, projects: { ...settings.projects, [projectId!]: p } });
-  const kindValue = (k: NotifyKind) => project?.kinds?.[k] ?? settings.kinds[k];
-  const enable = () =>
+  const enable = (fresh = false) =>
     run(async () => {
       setNote('');
-      const e = await enablePush(data.publicKey);
+      const e = await enablePush(data.publicKey, fresh);
       if (e === 'denied') setNote('denied');
       else if (e) throw new Error(e);
       else setNote('A test notification is on its way.');
@@ -397,11 +348,14 @@ export function NotificationsSetup({ projectId, projectName }: { projectId?: str
             <button className="btn small" disabled={busy} onClick={() => run(async () => { await api(`/api/push/subscriptions/${mine.id}/test`, { method: 'POST' }); setNote('A test notification is on its way.'); await reload(); })}>
               Send test
             </button>
+            <button className="btn small" disabled={busy} onClick={() => enable(true)} title="A new subscription for this device, for when tests are sent but never arrive">
+              Re-subscribe
+            </button>
           </div>
         ) : (
           <div className="row wrap">
             <span className="grow notify-intro">Get a notification on this device when something needs you or a task finishes.</span>
-            <button className="btn small primary" disabled={busy} onClick={enable}>
+            <button className="btn small primary" disabled={busy} onClick={() => enable()}>
               Enable notifications
             </button>
           </div>
@@ -441,27 +395,57 @@ export function NotificationsSetup({ projectId, projectName }: { projectId?: str
         <QuietHours value={settings.quiet} onChange={(quiet) => save({ ...settings, quiet })} />
       </div>
 
-      {projectId && project && (
-        <>
-          <h3>{projectName ? `For ${projectName}` : 'For this project'}</h3>
-          <div className="card notify-kinds">
-            <Switch label="Notifications from this project" checked={!project.off} onChange={(v) => setProject({ ...project, off: !v })} />
-            {!project.off &&
-              KINDS.filter((k) => k.id !== 'update').map((k) => (
-                <Switch
-                  key={k.id}
-                  label={k.label}
-                  detail={project.kinds?.[k.id] === undefined ? undefined : 'Set for this project'}
-                  checked={kindValue(k.id)}
-                  onChange={(v) => setProject({ ...project, kinds: { ...(project.kinds ?? {}), [k.id]: v } })}
-                />
-              ))}
-          </div>
-        </>
-      )}
       {guide && <InstallGuide onClose={() => setGuide(false)} />}
     </>
   );
+}
+
+/** A project's Setup → Notifications: whether this project notifies, and which kinds; the rest is on the System page. */
+export function ProjectNotificationsSetup({ projectId }: { projectId: string }) {
+  const { data } = useLive<PushInfo>('/api/push', (m) => m.type === 'push');
+  const [settings, setSettings] = useState<NotifySettings | null>(null);
+  const { error, run } = useAction();
+  useEffect(() => {
+    if (data) setSettings(data.settings);
+  }, [data]);
+  if (!settings) return null;
+  const project = settings.projects[projectId] ?? {};
+  const setProject = (p: { off?: boolean; kinds?: Partial<Record<NotifyKind, boolean>> }) => {
+    const next = { ...settings, projects: { ...settings.projects, [projectId]: p } };
+    setSettings(next);
+    void run(async () => setSettings((await api<{ settings: NotifySettings }>('/api/push/settings', { method: 'PUT', body: next })).settings));
+  };
+  return (
+    <>
+      <p className="small">
+        <a href={href('system', 'notifications')}>Devices and what is sent, on the System page</a>
+      </p>
+      <div className="card notify-kinds">
+        <Switch label="Notifications from this project" checked={!project.off} onChange={(v) => setProject({ ...project, off: !v })} />
+        {!project.off &&
+          KINDS.filter((k) => k.id !== 'update').map((k) => (
+            <Switch
+              key={k.id}
+              label={k.label}
+              detail={project.kinds?.[k.id] === undefined ? undefined : 'Set for this project'}
+              checked={project.kinds?.[k.id] ?? settings.kinds[k.id]}
+              onChange={(v) => setProject({ ...project, kinds: { ...(project.kinds ?? {}), [k.id]: v } })}
+            />
+          ))}
+        {error && <p className="error-text small">{error}</p>}
+      </div>
+    </>
+  );
+}
+
+/** What the device's service worker reported for the last push sent to it. */
+function received(d: Device) {
+  const sent = d.last_success_at ?? 0;
+  const got = d.last_received_at ?? 0;
+  // Receipts come within seconds; a push sent a moment ago is not yet "not received".
+  if (got + 5000 < sent) return Date.now() - sent < 60_000 ? <>not received yet</> : <span className="error-text">not received</span>;
+  if (d.last_show_error && (d.last_shown_at ?? 0) < got) return <span className="error-text">received, could not show: {d.last_show_error}</span>;
+  return got ? <>received {ago(got)}</> : <>no receipt yet</>;
 }
 
 function DeviceRow({ d, mine, onChange }: { d: Device; mine: boolean; onChange: () => Promise<void> }) {
@@ -470,7 +454,7 @@ function DeviceRow({ d, mine, onChange }: { d: Device; mine: boolean; onChange: 
   const [label, setLabel] = useState(d.label);
   const [sent, setSent] = useState(false);
   const patch = (body: Partial<Device>) => run(async () => { await api(`/api/push/subscriptions/${d.id}`, { method: 'PATCH', body }); await onChange(); });
-  const status = d.last_error && (d.last_error_at ?? 0) >= (d.last_success_at ?? 0) ? <span className="error-text">Last attempt failed {ago(d.last_error_at!)}: {d.last_error}</span> : d.last_success_at ? <>Last delivered {ago(d.last_success_at)}</> : <>Nothing sent yet</>;
+  const status = d.last_error && (d.last_error_at ?? 0) >= (d.last_success_at ?? 0) ? <span className="error-text">Last attempt failed {ago(d.last_error_at!)}: {d.last_error}</span> : d.last_success_at ? <>Last sent {ago(d.last_success_at)}{d.receipts && <> · {received(d)}</>}</> : <>Nothing sent yet</>;
   return (
     <li className="notify-device-row">
       <div className="notify-device-main">

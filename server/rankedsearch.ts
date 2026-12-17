@@ -1,5 +1,6 @@
 import { all, get, now } from './db.ts';
 import type { Row } from './db.ts';
+import { nearest } from './vecsearch.ts';
 
 // The ranked half of search.ts's searchItems: a query over the full-text index (searchschema.ts, built by
 // searchindex.ts). search.ts decides when to use it (index ready, the project's setting on) and falls back to word
@@ -107,7 +108,7 @@ const CLOSED = new Set(['done', 'dropped', 'settled', 'closed', 'fixed', 'dismis
 const DAY = 86_400_000;
 
 export type RankedHit = {
-  kind: 'task' | 'discussion' | 'doc' | 'chat' | 'preview' | 'report' | 'agent' | 'journal' | 'knowledge' | 'dashboard';
+  kind: 'task' | 'discussion' | 'doc' | 'chat' | 'preview' | 'report' | 'agent' | 'journal' | 'knowledge' | 'term' | 'tool' | 'dashboard';
   id: string;
   project_id: string;
   ref: string;
@@ -139,6 +140,10 @@ function itemRows(kind: string, list: string[]): Row[] {
       return all(`SELECT id, project_id, title, status AS state, updated_at AS ts FROM reports WHERE id ${IN}`, j);
     case 'knowledge':
       return all(`SELECT id, project_id, title, topic AS state, updated_at AS ts FROM knowledge_notes WHERE id ${IN}`, j);
+    case 'term':
+      return all(`SELECT id, project_id, name AS title, CASE proposed WHEN 1 THEN 'proposed' ELSE acronym END AS state, updated_at AS ts FROM terms WHERE id ${IN}`, j);
+    case 'tool':
+      return all(`SELECT id, project_id, name AS title, kind AS state, updated_at AS ts FROM project_tools WHERE id ${IN}`, j);
     case 'dashboard':
       // Dashboards and their tiles share the kind; a tile's state names its dashboard.
       return all(
@@ -164,11 +169,57 @@ function itemRows(kind: string, list: string[]): Row[] {
 
 const strip = (s: string) => s.replace(/[]/g, '');
 
+// ---------- meaning (embed.ts, vecsearch.ts) ----------
+//
+// With a query vector (only where the model runs: the runner's find and search_helm), every item gets its similarity
+// to the query (its best row, cosine of MiniLM vectors), and the closest items the words did not find are added. Order:
+// items whose title has every word stay first, ranked as before (an exact word match still ranks first); the rest by
+// their word score (relative to the best word hit, weighted 0.5 for one or two words down to 0.25 for four or more) plus
+// their similarity, so a strong paraphrase can pass a weak
+// match of the words in some long thread. Calibrated on searchbench.json's relevance cases.
+
+/** Least similarity for an item the words did not find. */
+export const SEM_MIN = 0.36;
+/** Items the words did not find, at most. */
+const SEM_LIMIT = 200;
+/** Kinds that crowd a list when short texts match loosely: their similarity counts this much less. */
+const SEM_PENALTY: Record<string, number> = { chat: 0.06, agent: 0.08, preview: 0.05, journal: 0.03 };
+/** How much the best word match counts next to similarity, by the number of words in the query. */
+const WORD_WEIGHT = [0.5, 0.5, 0.5, 0.35, 0.25];
+
+function semanticCandidates(q: Float32Array, projectId: string | null, archived: boolean | undefined, kindOf: string | undefined, best: Map<string, Row>): Map<string, number> {
+  const projects = projectId ? new Set([projectId]) : archived ? null : new Set(all('SELECT id FROM projects WHERE archived = 0').map((p) => String(p.id)));
+  const near = nearest(q, { projects, kinds: kindOf ? [kindOf] : undefined, limit: Infinity });
+  const sims = new Map<string, number>();
+  let added = 0;
+  for (const n of near) {
+    const s = n.sim - (SEM_PENALTY[n.kind] ?? 0);
+    sims.set(n.key, s);
+    if (!best.has(n.key) && s >= SEM_MIN && added < SEM_LIMIT) {
+      best.set(n.key, { rid: n.rid, src: '', kind: n.kind, item: n.item, bm: null });
+      added++;
+    }
+  }
+  return sims;
+}
+
+/** Re-order ranked hits with their similarity (above): title matches first as they were, the rest blended. */
+function blend<T extends { inTitle: number; score: number; sim: number }>(hits: T[], pieces: number) {
+  // Every word of a long query met somewhere in a long thread says little: the words count less the more there are.
+  const w = WORD_WEIGHT[Math.min(pieces, WORD_WEIGHT.length - 1)];
+  const top = hits.filter((h) => h.inTitle === 2 && h.score > 0);
+  const rest = hits.filter((h) => !(h.inTitle === 2 && h.score > 0));
+  const maxWord = Math.max(1e-9, ...rest.map((h) => h.score));
+  const key = (h: T) => (h.score > 0 ? w * (h.score / maxWord) : 0) + h.sim;
+  rest.sort((a, b) => key(b) - key(a));
+  hits.splice(0, hits.length, ...top, ...rest);
+}
+
 /**
  * Ranked hits, best first, at most `cap` of each kind; null when the index cannot answer (an FTS error), so the caller
  * uses word matching instead. `projectId` null: every project not archived (or every project, with `archived`).
  */
-export function rankedItems(projectId: string | null, query: string, opts: { kind?: string; cap: number; archived?: boolean; mark?: number }): RankedHit[] | null {
+export function rankedItems(projectId: string | null, query: string, opts: { kind?: string; cap: number; archived?: boolean; mark?: number; qvec?: Float32Array | null }): RankedHit[] | null {
   const m = buildMatch(query);
   if (!m) return [];
   try {
@@ -187,10 +238,12 @@ export function rankedItems(projectId: string | null, query: string, opts: { kin
     // Each item's best row.
     const best = new Map<string, Row>();
     for (const r of rows) if (!best.has(`${r.kind}:${r.item}`)) best.set(`${r.kind}:${r.item}`, r);
+    // Meaning (embed.ts): every item's similarity to the query, and the closest items the words did not find.
+    const sims = opts.qvec ? semanticCandidates(opts.qvec, projectId, opts.archived, kindOf, best) : null;
     const byKind = new Map<string, string[]>();
     for (const r of best.values()) byKind.set(r.kind, [...(byKind.get(r.kind) ?? []), r.item]);
     const t = now();
-    const hits: (RankedHit & { rid: number; tier: number })[] = [];
+    const hits: (RankedHit & { rid: number; tier: number; sim: number })[] = [];
     for (const [kind, list] of byKind) {
       for (const it of itemRows(kind, list)) {
         const k = (kind === 'task' ? (it.kind === 'discussion' ? 'discussion' : 'task') : kind) as RankedHit['kind'];
@@ -198,14 +251,15 @@ export function rankedItems(projectId: string | null, query: string, opts: { kin
         const r = best.get(`${kind}:${it.id}`)!;
         const age = Math.max(0, t - Number(it.ts)) / DAY;
         const inTitle = allInTitle.has(`${kind}:${it.id}`) ? 2 : someInTitle.has(`${kind}:${it.id}`) ? 1 : 0;
-        const score = -Number(r.bm) * (KIND_WEIGHT[kind] ?? 1) * (r.src === 'ev' ? FINAL_REPORT_WEIGHT : 1) * [1, 1.5, 3][inTitle] * (1 + 0.5 * 2 ** (-age / 30));
+        const score = r.bm == null ? 0 : -Number(r.bm) * (KIND_WEIGHT[kind] ?? 1) * (r.src === 'ev' ? FINAL_REPORT_WEIGHT : 1) * [1, 1.5, 3][inTitle] * (1 + 0.5 * 2 ** (-age / 30));
         const ref = kind === 'journal' ? it.task_id || it.doc_id || 'page:history' : kind === 'knowledge' ? 'page:knowledge' : kind === 'dashboard' ? 'page:dashboards' : kind === 'chat' ? '' : it.id;
-        hits.push({ kind: k, id: String(it.id), project_id: it.project_id, ref: ref ? `[[${ref}]]` : '', title: it.title, state: it.state, ts: Number(it.ts), text: '', hl: { title: it.title, text: '' }, inTitle, score, rid: r.rid, tier: 0 });
+        hits.push({ kind: k, id: String(it.id), project_id: it.project_id, ref: ref ? `[[${ref}]]` : '', title: it.title, state: it.state, ts: Number(it.ts), text: '', hl: { title: it.title, text: '' }, inTitle, score, rid: r.rid, tier: 0, sim: sims?.get(`${kind}:${it.id}`) ?? 0 });
       }
     }
     // About 15% apart is a different tier; within one, open before done.
     for (const h of hits) h.tier = h.score > 0 ? Math.floor(Math.log(h.score) / Math.log(1.15)) : -1e9;
     hits.sort((a, b) => b.tier - a.tier || Number(CLOSED.has(a.state)) - Number(CLOSED.has(b.state)) || b.score - a.score || b.ts - a.ts);
+    if (sims) blend(hits, m.count);
     const count = new Map<string, number>();
     const kept = hits.filter((h) => {
       const n = count.get(h.kind) ?? 0;
@@ -246,7 +300,7 @@ export function rankedItems(projectId: string | null, query: string, opts: { kin
         if (t.includes(MARK_OPEN)) own.set(`${src}:${r.item}`, t);
       }
     }
-    return kept.map(({ rid, tier: _tier, ...h }) => {
+    return kept.map(({ rid, tier: _tier, sim: _sim, ...h }) => {
       const row = marked.get(rid);
       // A view's NULL column (a chat message with no text) comes back NULL from highlight().
       const rb = String(row?.body ?? '');

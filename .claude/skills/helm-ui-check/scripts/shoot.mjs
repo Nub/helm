@@ -2,7 +2,7 @@
 // Screenshot routes of a scratch Helm, logged in, at several device sizes, and audit each for phone layout problems.
 //
 //   node shoot.mjs [--name N] [--routes '#/,#/p/{project}/tasks'] [--devices phone,desktop] [--out DIR]
-//                  [--full] [--theme dark|light] [--tz IANA] [--wait MS] [--no-audit] [--url URL --token T]
+//                  [--full] [--theme dark|light] [--tz IANA] [--wait MS] [--no-audit] [--click SELECTOR] [--url URL --token T]
 //
 // {project} in a route is replaced by the first project's id. Prints one JSON line per shot:
 // {"route", "device", "file", "errors", "audit"} and exits 1 if any page threw a script error.
@@ -43,6 +43,7 @@ try {
     for (const route of routes) {
       page.errors.length = 0;
       await page.go(route, { wait: Number(o.wait ?? 700) });
+      if (o.click) { await page.eval((q) => document.querySelector(q)?.scrollIntoView({ block: 'center' }), String(o.click)); await (device === 'desktop' || device === 'laptop' ? page.click(String(o.click)) : page.tap(String(o.click))); await new Promise((r) => setTimeout(r, 400)); }
       const file = await page.shot(join(out, `${slug(route)}-${device}.png`), { full: Boolean(o.full) });
       const row = { route, device, file, errors: [...page.errors] };
       if (!o['no-audit']) row.audit = await page.audit();

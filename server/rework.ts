@@ -29,7 +29,7 @@ import { floorOf } from './telemetryreset.ts';
  * Unused speed, per project over a period: commands waited on with nothing else in hand while independent work sat
  * queued; parallel slots (builder mode: the builder and its subagent limit) left empty while independent work was
  * queued; a host free while a heavy job of the project queued (commands.ts free_ms). Independence is judged as the
- * builder's fan-out does (no path named by both, not marked risky), from the tasks as they are now.
+ * builder's fan-out does (no path named by both), from the tasks as they are now.
  */
 
 db.exec(`CREATE TABLE IF NOT EXISTS task_rework (
@@ -340,14 +340,19 @@ export type Repeat = {
 };
 
 /** Errors that hit two or more tasks, most tasks first. */
-export function repeatsOf(rows: TaskRework[], limit = 8): { groups: { sig: string; occ: Occurrence[] }[] } {
+/** Helm steering, not a failure: a gate refusing complete_task, a command parked for a host or the GPU. */
+const GATE_REPLY = /^(not completed yet|parked, not refused)/i;
+export const isGateReply = (text: string) => GATE_REPLY.test(String(text).trim());
+
+export function repeatsOf(rows: TaskRework[], limit = 8): { groups: { sig: string; occ: Occurrence[] }[]; gates: number } {
   const by = new Map<string, Occurrence[]>();
-  for (const r of rows) for (const e of r.errors) (by.get(e.sig) ?? by.set(e.sig, []).get(e.sig)!).push({ task_id: r.task_id, title: r.title, agent_id: e.agent_id, ts: e.ts, text: e.text, tool: e.tool });
+  let gates = 0;
+  for (const r of rows) for (const e of r.errors) if (isGateReply(e.text)) gates++; else (by.get(e.sig) ?? by.set(e.sig, []).get(e.sig)!).push({ task_id: r.task_id, title: r.title, agent_id: e.agent_id, ts: e.ts, text: e.text, tool: e.tool });
   const groups = [...by]
     .map(([sig, occ]) => ({ sig, occ: occ.sort((a, b) => a.ts - b.ts) }))
     .filter((g) => new Set(g.occ.map((o) => o.task_id)).size >= 2)
     .sort((a, b) => new Set(b.occ.map((o) => o.task_id)).size - new Set(a.occ.map((o) => o.task_id)).size || b.occ.length - a.occ.length);
-  return { groups: groups.slice(0, limit) };
+  return { groups: groups.slice(0, limit), gates };
 }
 
 const lower = (s: unknown) => String(s ?? '').toLowerCase();
@@ -514,9 +519,35 @@ const clip = (spans: [number, number][], from: number, to: number): [number, num
 const overlapsPaths = (a: string[], b: string[]) => a.some((p) => b.some((q) => q === p || q.startsWith(p.endsWith('/') ? p : `${p}/`) || p.startsWith(q.endsWith('/') ? q : `${q}/`)));
 
 /** The project's unused speed over [from, to). */
+/** The stretches of [from, to] a project was at rest or stopped, from its mode log (before the first entry: running). */
+export function restSpans(projectId: string, from: number, to: number): [number, number][] {
+  const log = all('SELECT mode, at FROM project_mode_log WHERE project_id = ? ORDER BY at, id', projectId);
+  const out: [number, number][] = [];
+  let start: number | null = null;
+  for (const e of log) {
+    const held = e.mode === 'at_rest' || e.mode === 'stopped';
+    if (held && start == null) start = Number(e.at);
+    else if (!held && start != null) { out.push([start, Number(e.at)]); start = null; }
+  }
+  if (start != null) out.push([start, Infinity]);
+  return clip(out, from, to);
+}
+
+const runningPieces = (rest: [number, number][], a: number, b: number): [number, number][] => {
+  const out: [number, number][] = [];
+  let at = a;
+  for (const [c, d] of rest) {
+    if (d <= at || c >= b) continue;
+    if (c > at) out.push([at, c]);
+    at = Math.max(at, d);
+  }
+  if (at < b) out.push([at, b]);
+  return out;
+};
+
 export function unusedSpeed(projectId: string, from: number, to: number): Speed {
   // Each task's state over time, from its history.
-  const tasks = new Map(all("SELECT id, title, description, risky FROM tasks WHERE project_id = ? AND kind = 'task'", projectId).map((t) => [String(t.id), t]));
+  const tasks = new Map(all("SELECT id, title, description FROM tasks WHERE project_id = ? AND kind = 'task'", projectId).map((t) => [String(t.id), t]));
   const paths = new Map<string, string[]>();
   const pathsOf = (id: string) => paths.get(id) ?? paths.set(id, namedPaths(`${tasks.get(id)?.title ?? ''}\n${tasks.get(id)?.description ?? ''}`)).get(id)!;
   const changes = all("SELECT s.task_id, s.state, s.at FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE t.project_id = ? AND t.kind = 'task' AND s.at < ? ORDER BY s.at, s.id", projectId, to);
@@ -530,6 +561,7 @@ export function unusedSpeed(projectId: string, from: number, to: number): Speed 
   for (; i < changes.length && Number(changes[i].at) <= from; i++) state.set(String(changes[i].task_id), String(changes[i].state));
   const slots = 1 + subagentLimit(projectId);
   const queuedSegs: [number, number][] = [];
+  const rest = restSpans(projectId, from, to);
   let emptySlot = 0;
   let at = from;
   const measure = (until: number) => {
@@ -537,10 +569,13 @@ export function unusedSpeed(projectId: string, from: number, to: number): Speed 
     const active = [...state].filter(([, s]) => s === 'active').map(([id]) => id);
     const activePaths = active.map(pathsOf);
     const blocked = (id: string) => (waits.get(id) ?? []).some((w) => Number(w.created_at) <= at && (w.finished_at == null || Number(w.finished_at) > at));
-    const queued = [...state].filter(([id, s]) => s === 'scheduled' && !tasks.get(id)?.risky && !blocked(id) && !activePaths.some((p) => overlapsPaths(pathsOf(id), p)));
+    const queued = [...state].filter(([id, s]) => s === 'scheduled' && !blocked(id) && !activePaths.some((p) => overlapsPaths(pathsOf(id), p)));
     if (queued.length) {
-      queuedSegs.push([at, until]);
-      if (slots != null) emptySlot += Math.min(Math.max(0, slots - active.length), queued.length) * (until - at);
+      // Only while the project's mode lets work run: not at rest or stopped.
+      for (const [a, b] of runningPieces(rest, at, until)) {
+        queuedSegs.push([a, b]);
+        if (slots != null) emptySlot += Math.min(Math.max(0, slots - active.length), queued.length) * (b - a);
+      }
     }
   };
   for (; i < changes.length; i++) {
@@ -582,6 +617,8 @@ export type ProjectRework = {
   chart: { labels: string[]; values: (number | null)[] };
   top: { task_id: string; title: string; share: number | null; rework_ms: number; biggest: string }[];
   repeats: Repeat[];
+  /** Helm's own gate replies in the window (not in repeats). */
+  gates: number;
   speed: Speed;
 };
 
@@ -623,6 +660,7 @@ function projectRework(pr: Row, p: Periods, floor = 0): ProjectRework | null {
   const hist = rows.filter((r) => Number(r.finished_at) >= p.edges[0]);
   if (!hist.length) return null;
   const s = shareOfRows(cur);
+  const reps = repeatsOf(hist);
   const kinds = REWORK_KINDS.map((k) => ({ kind: k, label: REWORK_LABEL[k], n: cur.reduce((n, r) => n + r.kinds[k].n, 0), ms: cur.reduce((n, r) => n + r.kinds[k].ms, 0) })).filter((k) => k.n > 0);
   const values = p.edges.map((a, i) => shareOfRows(hist.filter((r) => Number(r.finished_at) >= a && Number(r.finished_at) < (p.edges[i + 1] ?? p.end))).share);
   const top = [...cur]
@@ -641,7 +679,8 @@ function projectRework(pr: Row, p: Periods, floor = 0): ProjectRework | null {
     kinds,
     chart: { labels: p.labels, values },
     top,
-    repeats: judgeRepeats(String(pr.id), repeatsOf(hist).groups),
+    repeats: judgeRepeats(String(pr.id), reps.groups),
+    gates: reps.gates,
     speed: unusedSpeed(String(pr.id), Math.max(p.curStart, Math.min(floor, now())), Math.min(p.end, now())),
   };
 }
@@ -656,6 +695,7 @@ export function reworkText(projectId: string, p: Periods): string {
   return [
     `Rework, ${p.period === 'week' ? 'last 7 days' : 'today'}: ${v.share ?? '–'}% of work time (before ${v.prev ?? '–'}%; ${v.tasks_n} task(s)). ${v.kinds.map((k) => `${k.label} ${k.n}${k.ms ? ` (${mins(k.ms)})` : ''}`).join('; ') || 'none'}.`,
     ...v.top.map((t) => `- [[${t.task_id}]]: ${t.share ?? '?'}% rework, mostly ${t.biggest.toLowerCase()}`),
+    `Helm gate replies (not errors, not in the list below): ${v.gates}.`,
     `Repeats (errors in 2+ tasks, ${p.period === 'week' ? '8 weeks' : '14 days'}):${v.repeats.length ? '' : ' none.'}`,
     ...v.repeats.map((r) => `- "${r.text.slice(0, 120)}": ${r.count}× in ${r.tasks.length} tasks; ${r.self ? 'the error says the fix; ' : ''}${r.known ? `known (${r.by!.kind} ${r.by!.kind === 'task' ? `[[${r.by!.id}]]` : `"${r.by!.title}"`}), given ${r.given}/${r.knownHits}, search top 2 ${r.top2}/${r.knownHits}` : 'not known'}`),
     `Unused speed: waited on commands ${mins(sp.idle_ms)} (${mins(sp.idle_with_work_ms)} of it with independent work queued); ${sp.empty_slot_ms == null ? '' : `empty slots while work queued ${mins(sp.empty_slot_ms)} of ${sp.slots}; `}a host free while heavy jobs queued ${mins(sp.host_free_ms)} (${sp.heavy_queued} queued).`,

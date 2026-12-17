@@ -17,6 +17,9 @@ const { buildSearchIndexNow } = await import('./searchindex.ts');
 const USER = { author: 'user' as const, name: 'You' };
 const MIN = 60_000;
 db.freezeClock();
+// The transcript runs about 25 minutes and the view counts "today" in the user's zone: start it at noon of a day so it
+// cannot straddle midnight, whatever the real time is.
+db.advanceClock(tel.periodsOf('day').curStart + 12 * 60 * MIN - db.now());
 
 const id = db.newId('pr');
 const s = structure.defaultStructure();
@@ -140,4 +143,27 @@ test('unused speed: a command waited on while independent work sat queued', () =
   assert.equal(sp.host_free_ms, 30_000);
   assert.equal(sp.heavy_queued, 1);
   void q;
+});
+
+test('a project at rest or stopped adds no queued or empty-slot time for that span', () => {
+  const from = db.now();
+  // The previous test left a queued task and an active one; rest the project for the middle 2 of 5 minutes.
+  db.run('INSERT INTO project_mode_log (project_id, mode, at) VALUES (?, ?, ?)', id, 'at_rest', from + MIN);
+  db.run('INSERT INTO project_mode_log (project_id, mode, at) VALUES (?, ?, ?)', id, 'queue_only', from + 3 * MIN);
+  db.advanceClock(5 * MIN);
+  const sp = rw.unusedSpeed(id, from, db.now());
+  assert.equal(sp.queued_ms, 3 * MIN);
+  assert.deepEqual(rw.restSpans(id, from, db.now()), [[from + MIN, from + 3 * MIN]]);
+  // Stopped for good: nothing counts after it.
+  db.run('INSERT INTO project_mode_log (project_id, mode, at) VALUES (?, ?, ?)', id, 'stopped', from + 4 * MIN);
+  assert.equal(rw.unusedSpeed(id, from, db.now()).queued_ms, 2 * MIN);
+});
+
+test('Helm gate replies count apart from repeated errors', () => {
+  const err = (text: string, task_id: string) => ({ task_id, title: task_id, kind: '', errors: [{ sig: rw.errorSignature(text) ?? text, agent_id: 'a', ts: 1, text, tool: 'mcp__helm__complete_task' }] }) as any;
+  const rows = ['t1', 't2'].flatMap((t) => [err('Not completed yet. Before you finish:\n1. x', t), err('Parked, not refused: GPU is taken', t)]);
+  const r = rw.repeatsOf(rows);
+  assert.equal(r.gates, 4);
+  assert.equal(r.groups.length, 0);
+  assert.ok(rw.isGateReply('Not completed yet: a decision'));
 });

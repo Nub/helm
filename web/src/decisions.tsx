@@ -103,7 +103,7 @@ export function DecisionsPage({ s }: { s: ProjectState }) {
   const list = (data?.decisions ?? []).filter((d) => !onlyAllows || !/^Deny/.test(d.answer));
   return (
     <section className="narrow decisions-page">
-      <a className="back" href={href('p', pid, 'setup')}>
+      <a className="back" href={href('p', pid, 'setup', 'permissions')}>
         <Icon name="back" size={16} /> Setup
       </a>
       <PageHeader title="Decisions made for you" />

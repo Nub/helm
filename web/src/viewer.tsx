@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PointerEvent as RPointerEvent, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon, useScrollLock } from './ui';
+import { SiteFrame } from './siteviewer';
+import type { SiteRef } from './siteviewer';
 import { clampView, pinchStart, pinchView, zoomAround } from './zoom';
 import type { Box, PinchStart, View } from './zoom';
 
@@ -31,7 +33,8 @@ export type ViewerItem = {
 };
 
 type Open = { items: ViewerItem[]; index: number } | { frame: Frame };
-type Frame = { src: string; title: string; sandbox?: string };
+/** `site`: a published site (siteviewer.tsx), whose page may send a result back to its task. */
+type Frame = { src: string; title: string; sandbox?: string; allow?: string; site?: SiteRef };
 let setOpenGlobal: ((o: Open | null) => void) | null = null;
 
 /**
@@ -64,11 +67,13 @@ export function ViewerHost() {
   return createPortal(<Viewer items={open.items} index={open.index} setIndex={(index) => setOpen({ ...open, index })} onClose={() => setOpen(null)} />, document.body);
 }
 
-function FrameView({ src, title, sandbox, onClose }: Frame & { onClose: () => void }) {
+function FrameView({ src, title, sandbox, allow, site, onClose }: Frame & { onClose: () => void }) {
   useScrollLock();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      // A site's confirm sheet is open over the frame (siteviewer.tsx): Escape closes that first.
+      if (document.querySelector('.site-submit')) return;
       e.stopPropagation();
       onClose();
     };
@@ -86,7 +91,7 @@ function FrameView({ src, title, sandbox, onClose }: Frame & { onClose: () => vo
           <Icon name="external" size={16} /> Open in browser
         </a>
       </div>
-      <iframe src={src} title={title} sandbox={sandbox} />
+      {site ? <SiteFrame src={src} title={title} site={site} /> : <iframe src={src} title={title} sandbox={sandbox} allow={allow} />}
     </div>
   );
 }

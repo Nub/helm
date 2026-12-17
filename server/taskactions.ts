@@ -65,7 +65,7 @@ export const ACTIONS: Record<string, { from: string[]; to: string; label: string
  * Do a task action as the user. Starting while the project is winding down, at rest or stopped needs `anyway` (the
  * user confirmed); without it the answer says so with needsConfirm.
  */
-export async function taskAction(task: Row, action: string, anyway = false): Promise<{ error?: string; needsConfirm?: boolean }> {
+export async function taskAction(task: Row, action: string, anyway = false, answering?: string): Promise<{ error?: string; needsConfirm?: boolean }> {
   const a = ACTIONS[action];
   if (!a) return { error: `No task action "${action}".` };
   if (isDiscussion(task)) return { error: `${a.label} applies to tasks; this is a discussion. Turn it into a task first.` };
@@ -84,7 +84,7 @@ export async function taskAction(task: Row, action: string, anyway = false): Pro
     };
   }
   if (held) startedAnyway(task.project_id);
-  setTaskState(task, a.to, USER, held ? `started anyway while the project is ${modeWords(task.project_id)}` : '');
+  setTaskState(task, a.to, USER, held ? `started anyway while the project is ${modeWords(task.project_id)}` : '', answering);
   // A Spec change being planned: Approve or Start settles the edited entries, Drop marks them not planned.
   onTaskDecision(task, action);
   // Interrupt stops the agents working on the task now (not the director, who is told and winds the rest down).

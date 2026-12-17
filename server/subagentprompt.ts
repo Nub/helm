@@ -6,11 +6,17 @@ import { getChoice } from './settings.ts';
 /** How many subagents a builder may have running at once (0: none). */
 export const subagentLimit = (projectId: string) => Number(getChoice(projectId, 'builder_subagents')) || 0;
 
+/** Machines are shared by every project: one queue per resource (hosts.ts), never deals between agents. Builders and the director are told. */
+export const SHARED_HOSTS_RULE = `Hosts and their GPUs are shared by every project through one queue per resource: get one only through Helm (a heavy command, or claim_host), and never arrange loans, hand-backs, swaps or watches for a host or GPU with other agents or projects, and never message another project about one (message_project refuses it): use claim_host and release_host, and list_hosts shows who holds what. Hold one resource at a time: Helm refuses a second one you would have to wait for, since two holders waiting on each other deadlock.`;
+
 /** What a builder is told about long commands and heavy jobs (commands.ts, hosts.ts). */
 export const WAITS_SECTION = [
   `# Long commands and heavy jobs: never sit waiting`,
   `Helm remembers how long each command took last time. A command expected to take over a minute (a build, a test suite, a render) starts with run_in_background: true; carry on meanwhile with work that does not need its result (reading, the next part, a light subagent) and return to it when it finishes. Helm refuses a known long command started in the foreground.`,
-  `Heavy jobs are per machine: one build, render or test run at a time on each host. Before a heavy job, claim a free host that suits it with claim_host heavy: true (list_hosts shows each host, what it is for and who is on it), run the job there, and Helm releases the claim when the command ends. With several hosts free, spread heavy jobs over them rather than queueing on one. With none free, the job waits: fill the time with light work, and Helm tells you when a host frees.`,
+  `Heavy jobs are per machine: one build, render or test run at a time on each host. A heavy command needs no claim_host: start it in the background and Helm takes the host's heavy slot for it (the host your ssh names, or this machine), freeing it when the command ends. Put HELM_RESOURCE=gpu before the command for another resource, HELM_HOST=name for another host. When the slot is taken, Helm parks the command and runs it itself when your turn comes, then sends you its exit code and output: do other work or end your turn, never run it again. claim_host heavy: true (or resource) only for a series of jobs that must hold the slot between them; release_host when done.`,
+  `Name a long job in the Bash description, add HELM_ESTIMATE_MIN=n before it when you know better than its last runs, and have it print \`HELM-PROGRESS n/N step\` lines where it can: the user sees the job's progress on the task, Home and Hosts.`,
+  `A long ssh to a project host (and any command Helm runs for you) is supervised: Helm runs it detached on the host and stops it after max(5 min, a quarter of its estimate) with no output, CPU or GPU use, or at max(4× estimate, 4 h) (HELM_MAX_MIN=n sets it; HELM_RETRY=1 retries a stopped job once); a busy but quiet job prints HELM-ALIVE lines or touches $HELM_HEARTBEAT. No polling: Helm tells you when it ends.`,
+  SHARED_HOSTS_RULE,
 ].join('\n');
 
 /** What a builder is told about its subagents (structure.ts). */

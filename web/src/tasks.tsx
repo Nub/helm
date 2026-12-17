@@ -6,7 +6,8 @@ import { ConsolidateButton, ConsolidationCard } from './consolidate';
 import { EntriesCard, FindingsCard } from './specwork';
 import { useStoredForm } from './drafts';
 import type { ReactNode } from 'react';
-import { ApiError, api, prefetch, useLive } from './api';
+import { ApiError, api, prefetch, useLive, usePages, withEarlier } from './api';
+import { LoadMore } from './pager';
 import type { Agent, Origin, Preview, ProjectState, TaskPart, Task, TaskDetail, TaskState, TimelineItem, Attachment } from './api';
 import { InboxCard, RequestOutcome } from './inbox';
 import { TaskTimeCard } from './tasktime';
@@ -22,6 +23,7 @@ const RecipeProposalCard = lazyNamed<{ body: string; s: ProjectState }>(loadRele
 const TaskReports = lazyNamed<{ reports: import('./api').Report[]; pid: string; inline?: boolean }>(loadReports, 'TaskReports');
 import { TaskScopeBlock } from './dashscope';
 import { Thread } from './thread';
+import { ShowAll, expandedItem, useThreadPages } from './threadpages';
 import { ChangeCard, TaskSpecBlock } from './spec';
 import { ProposalCard, SnapshotCard } from './specdiscuss';
 import { useDragReorder } from './drag';
@@ -29,6 +31,7 @@ import { ImportancePicker, ImportanceTag, LEVEL, TieredList, recentChange } from
 import type { ThreadLine } from './thread';
 import { ClipCount, References } from './attachments';
 import { NeedsYou, PlanBlock, TaskAgents, TaskCommands, TaskTiming } from './tasknow';
+import { TaskJobs, isJob } from './jobs';
 import { TaskPreviews } from './previewlist';
 import { PinToggle, ProposalArea, ProposalStrip, linkedRequestId, pinCtx } from './proposal';
 import { Fold, FoldHead, StickyHead, jumpTo, useFold } from './fold';
@@ -36,8 +39,8 @@ import type { PinCtx } from './proposal';
 import { Chips, Clamp, EdgeProgress, Empty, Icon, Markdown, Sheet, Status, Tag, ago, clock, go, href, modelLabel, useAction, PlainRefs, openPreview } from './ui';
 import { RunTimer, withPeriodDividers } from './sessions';
 import { QuickDone } from './team';
-import { tokensText } from './usage.ts';
-import { when } from './time';
+import { compactNumber, tokensText } from './usage.ts';
+import { shortWhen, when } from './time';
 import { TaskStanding, TaskStatus } from './taskstatus';
 
 // ---------- states and actions ----------
@@ -54,11 +57,13 @@ export const TASK_STATE_LABEL: Record<TaskState, string> = {
 const OPEN: TaskState[] = ['planning', 'waiting', 'scheduled', 'active', 'paused'];
 const STATE_ORDER: TaskState[] = ['planning', 'active', 'scheduled', 'waiting', 'paused', 'done', 'dropped'];
 
-export function TaskStateTag({ state }: { state: TaskState }) {
+/** stuck: an Active task the watchdog marked Stuck shows that instead of In progress (server/watchdog.ts). */
+export function TaskStateTag({ state, stuck = false }: { state: TaskState; stuck?: boolean }) {
+  if (stuck && state === 'active') return <Tag tone="task-st ts-stuck">Stuck</Tag>;
   return <Tag tone={`task-st ts-${state}`}>{TASK_STATE_LABEL[state]}</Tag>;
 }
 
-type Action = 'approve' | 'start' | 'interrupt' | 'resume' | 'drop' | 'unschedule';
+type Action = 'approve' | 'start' | 'interrupt' | 'resume' | 'drop' | 'unschedule' | 'poke';
 
 /** The one-tap action a task offers in its state, if any. */
 function primaryAction(state: TaskState): { action: Action; label: string; icon: string; tone: string } | null {
@@ -83,10 +88,16 @@ function quickAction(state: TaskState): { action: Action; label: string; icon: s
   return null;
 }
 
-function useTaskActions(task: Task, onDone?: (state: TaskState) => void) {
+/** The state each action leads to, shown at once (optimistic) and taken back if the server refuses. */
+const ACTION_TO: Record<Action, TaskState> = { approve: 'scheduled', start: 'active', interrupt: 'paused', resume: 'active', drop: 'dropped', unschedule: 'waiting', poke: 'active' };
+
+/** onDone(state): show the task in that state now; onDone(null): take that back. */
+function useTaskActions(task: Task, onDone?: (state: TaskState | null) => void) {
   const { busy, error, run } = useAction();
   const act = (action: Action) => {
     if (action === 'drop' && !confirm(`Drop the task “${task.title}”? The director is told to stop any work on it.`)) return;
+    onDone?.(ACTION_TO[action]);
+    let done = false;
     void run(async () => {
       try {
         await api(`/api/tasks/${task.id}/${action}`, { method: 'POST', body: {} });
@@ -96,9 +107,8 @@ function useTaskActions(task: Task, onDone?: (state: TaskState) => void) {
         if (!confirm(err.message)) return;
         await api(`/api/tasks/${task.id}/${action}`, { method: 'POST', body: { anyway: true } });
       }
-      const to: Record<Action, TaskState> = { approve: 'scheduled', start: 'active', interrupt: 'paused', resume: 'active', drop: 'dropped', unschedule: 'waiting' };
-      onDone?.(to[action]);
-    });
+      done = true;
+    }).then(() => !done && onDone?.(null));
   };
   const move = (to: 'top' | 'up' | 'down' | 'bottom') => void run(() => api(`/api/tasks/${task.id}/move`, { body: { to } }));
   /** Correct a mis-filing: a task nobody has worked on becomes a discussion, same thread. */
@@ -198,32 +208,35 @@ const GROUPS: { id: string; title: string; states: TaskState[] }[] = [
   { id: 'paused', title: 'Paused', states: ['paused'] },
 ];
 
-const TIMELINE_KEY = 'helm.work.timeline';
-const TimelineView = lazyNamed<{ s: ProjectState }>(() => import('./timeline'), 'TimelineView');
 
 /** `embedded`: a section of the Work page (work.tsx), under its heading. */
 export function TasksSection({ s, page = false, initialSort = 'queue', embedded = false }: { s: ProjectState; page?: boolean; initialSort?: TaskSort; embedded?: boolean }) {
   const [sort, setSort] = useState<TaskSort>(initialSort);
   const [showClosed, setShowClosed] = useState(false);
-  // The Timeline (timeline.tsx) instead of the list, on the Work page; remembered on this device.
-  const canTimeline = page && initialSort !== 'needs';
-  const [timelineOn, setTimelineOn] = useState(() => localStorage.getItem(TIMELINE_KEY) === '1');
-  const timeline = canTimeline && timelineOn;
-  const showTimeline = (on: boolean) => {
-    setTimelineOn(on);
-    localStorage.setItem(TIMELINE_KEY, on ? '1' : '0');
-  };
   const [editing, setEditing] = useState<Task | 'new' | null>(null);
   // Optimistic state and queue order until the project refetches.
-  const [stateOverride, setStateOverride] = useState<Record<string, TaskState>>({});
+  // A state override lasts until the server's row changes (a refetch for something else keeps it).
+  const [stateOverride, setStateOverride] = useState<Record<string, { state: TaskState; at: number }>>({});
   const [order, setOrder] = useState<string[] | null>(null);
   useEffect(() => {
-    setStateOverride({});
+    setStateOverride((o) => {
+      const keep = Object.entries(o).filter(([id, v]) => s.tasks.some((t) => t.id === id && t.updated_at === v.at && t.state !== v.state));
+      return keep.length === Object.keys(o).length ? o : Object.fromEntries(keep);
+    });
     setOrder(null);
   }, [s.tasks]);
 
+  const setState = (id: string) => (state: TaskState | null) =>
+    setStateOverride((o) => {
+      const n = { ...o };
+      const t = s.tasks.find((x) => x.id === id);
+      if (state && t) n[id] = { state, at: t.updated_at };
+      else delete n[id];
+      return n;
+    });
+
   const tasks = useMemo(() => {
-    const list = s.tasks.map((t) => (stateOverride[t.id] ? { ...t, state: stateOverride[t.id] } : t));
+    const list = s.tasks.map((t) => (stateOverride[t.id] ? { ...t, state: stateOverride[t.id].state } : t));
     if (order) list.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     return list;
   }, [s.tasks, stateOverride, order]);
@@ -232,7 +245,11 @@ export function TasksSection({ s, page = false, initialSort = 'queue', embedded 
   const needs = tasks.filter(needsResponse);
   const rest = sort === 'importance' ? tasks : tasks.filter((t) => !needsResponse(t));
   const open = rest.filter((t) => OPEN.includes(t.state));
-  const closed = rest.filter((t) => !OPEN.includes(t.state)).sort((a, b) => b.updated_at - a.updated_at);
+  // The state holds the newest closed tasks; earlier ones load on demand (server/pages.ts), counted in the header.
+  const earlier = usePages<Task>(showClosed ? `/api/projects/${s.project.id}/tasks/closed` : null, 'tasks', s.cursors?.tasks_closed);
+  const closed = withEarlier(rest.filter((t) => !OPEN.includes(t.state)).sort((a, b) => b.updated_at - a.updated_at), earlier.items.filter((t) => !tasks.some((x) => x.id === t.id)));
+  // Closed tasks pinned under Needs response are not counted again here.
+  const closedTotal = Math.max(closed.length, (s.counts?.tasks_closed ?? 0) - tasks.filter((t) => !OPEN.includes(t.state) && !rest.includes(t)).length);
   // The Needs-response filter (and where the old Inbox tab leads): discussions awaiting a response are listed too.
   const discNeeds = sort === 'needs' ? [...s.discussions.filter((d) => d.kind !== 'task'), ...(s.request_holders ?? [])].filter(needsResponse) : [];
   // Dragging a Scheduled row (by its handle) into the Active section starts it, as Start now does.
@@ -240,16 +257,15 @@ export function TasksSection({ s, page = false, initialSort = 'queue', embedded 
   const [overActive, setOverActive] = useState(false);
   const startTask = (id: string) => {
     const act = async (anyway: boolean) => api(`/api/tasks/${id}/start`, { method: 'POST', body: anyway ? { anyway: true } : {} });
-    setStateOverride((o) => ({ ...o, [id]: 'active' }));
+    setState(id)('active');
     void act(false)
       .catch(async (err) => {
         // Winding down, at rest or stopped: starting a task asks first, and starts only it.
         if (!(err instanceof ApiError && err.data?.needsConfirm) || !confirm(err.message)) throw err;
         await act(true);
       })
-      .catch(() => setStateOverride((o) => { const n = { ...o }; delete n[id]; return n; }));
+      .catch(() => setState(id)(null));
   };
-  const setState = (id: string) => (state: TaskState) => setStateOverride((o) => ({ ...o, [id]: state }));
 
   const row = (t: Task, reorder?: ReorderProps) => <TaskRow key={t.id} t={t} s={s} onEdit={() => setEditing(t)} onState={setState(t.id)} reorder={reorder} showState={sort !== 'queue'} />;
 
@@ -269,10 +285,7 @@ export function TasksSection({ s, page = false, initialSort = 'queue', embedded 
       {/* One row: the order on the left, Add on the right. */}
       <div className="section-head tasks-head">
         {page && !embedded && <h1 className="page-title">Tasks</h1>}
-        {canTimeline && (
-          <Chips value={timeline ? 'timeline' : 'list'} onChange={(v) => showTimeline(v === 'timeline')} options={[{ id: 'list', label: 'List' }, { id: 'timeline', label: 'Timeline' }]} />
-        )}
-        {tasks.length > 0 && !timeline && (
+        {tasks.length > 0 && (
           <label className="sort">
             <select aria-label="Order" value={sort} onChange={(e) => setSort(e.target.value as TaskSort)}>
               <option value="queue">Queue order</option>
@@ -290,7 +303,6 @@ export function TasksSection({ s, page = false, initialSort = 'queue', embedded 
           <Icon name="plus" size={16} /> Add task
         </button>
       </div>
-      {timeline ? <TimelineView s={s} /> : <>
       <NeedsGroup list={needs} />
       {sort === 'needs' && <NeedsGroup list={discNeeds} title="Discussions needing response" />}
       {sort === 'needs' && !needs.length && !discNeeds.length && <Empty title="Nothing needs you" />}
@@ -351,12 +363,12 @@ export function TasksSection({ s, page = false, initialSort = 'queue', embedded 
       {closed.length > 0 && sort !== 'needs' && (
         <div className="task-group group-closed">
           <button className="group-toggle" onClick={() => setShowClosed(!showClosed)} aria-expanded={showClosed}>
-            <Icon name="chevron" size={16} /> Done and dropped <span className="muted">{closed.length}</span>
+            <Icon name="chevron" size={16} /> Done and dropped <span className="muted">{closedTotal}</span>
           </button>
           {showClosed && <div className="stack">{closed.map((t) => row(t))}</div>}
+          {showClosed && <LoadMore more={earlier.more} busy={earlier.busy} error={earlier.error} left={closedTotal - closed.length} auto />}
         </div>
       )}
-      </>}
       {editing && <TaskEditor s={s} task={editing === 'new' ? null : editing} onClose={() => setEditing(null)} />}
     </section>
   );
@@ -433,7 +445,7 @@ function ReorderList({ tasks, render, onMove, onDragging, onOverActive, onActiva
 
 // ---------- one task row ----------
 
-function TaskRow({ t, s, onEdit, onState, reorder, showState = true }: { t: Task; s: ProjectState; onEdit: () => void; onState: (st: TaskState) => void; reorder?: ReorderProps; showState?: boolean }) {
+function TaskRow({ t, s, onEdit, onState, reorder, showState = true }: { t: Task; s: ProjectState; onEdit: () => void; onState: (st: TaskState | null) => void; reorder?: ReorderProps; showState?: boolean }) {
   const { busy, error, act, move, toDiscussion } = useTaskActions(t, onState);
   const primary = primaryAction(t.state);
   const [waitsOpen, setWaitsOpen] = useState(false);
@@ -443,10 +455,12 @@ function TaskRow({ t, s, onEdit, onState, reorder, showState = true }: { t: Task
   const link = href('p', s.project.id, 'tasks', t.id);
   // One meta line under the title, the same on every row: priority, reports, what it waits for, running time.
   // (No excerpt of the thread or the agent's status: that is in the task.)
-  const quick = t.kind !== 'discussion' ? quickAction(t.state) : null;
+  const stuck = t.state === 'active' && !!t.stuck_since;
+  // A Stuck task's one-tap control is Poke (Pause stays in its menu).
+  const quick = t.kind === 'discussion' ? null : stuck ? { action: 'poke' as Action, label: 'Poke', icon: 'refresh' } : quickAction(t.state);
   const merged = t.merged_into ? `Merged into ${t.merged_into_title ?? 'another task'}` : '';
   const fromReports = t.report_count ? `From ${t.report_count} ${t.report_count === 1 ? 'report' : 'reports'}` : '';
-  const flag = t.kind !== 'discussion' && t.state === 'active' && (t.stalled || t.awaiting_review);
+  const flag = t.kind !== 'discussion' && t.state === 'active' && (t.stalled || t.awaiting_review || stuck);
   // Done: a muted check before the title and "Done · time" in the meta line, instead of the state badge on the right.
   const done = t.state === 'done' && !t.merged_into;
 
@@ -461,7 +475,7 @@ function TaskRow({ t, s, onEdit, onState, reorder, showState = true }: { t: Task
               {t.title}
               <ClipCount n={t.attach_count} />
             </h3>
-            {t.merged_into ? <Tag tone="task-st ts-dropped">Merged</Tag> : !blocked(t) && !done && (showState || !isOpen) && <TaskStateTag state={t.state} />}
+            {t.merged_into ? <Tag tone="task-st ts-dropped">Merged</Tag> : !blocked(t) && !done && (showState || !isOpen || stuck) && <TaskStateTag state={t.state} stuck={stuck} />}
           </div>
           {(t.kind !== 'discussion' || done) && (
             <div className="task-meta small">
@@ -494,6 +508,7 @@ function TaskRow({ t, s, onEdit, onState, reorder, showState = true }: { t: Task
           items={[
             // A Scheduled row shows Start now as its own button; its menu has Unschedule instead.
             primary && t.state !== 'scheduled' ? { label: primary.label, onSelect: () => act(primary.action) } : false,
+            t.state === 'active' && t.kind !== 'discussion' && !stuck && { label: 'Poke', onSelect: () => act('poke') },
             t.state === 'scheduled' && t.kind !== 'discussion' && { label: 'Unschedule', onSelect: () => act('unschedule') },
             t.state === 'paused' && t.kind !== 'discussion' && { label: 'Schedule', onSelect: () => act('approve') },
             { label: 'Edit', onSelect: onEdit },
@@ -509,32 +524,11 @@ function TaskRow({ t, s, onEdit, onState, reorder, showState = true }: { t: Task
         </div>
         </div>
       </div>
+      {isOpen && <TaskJobs compact running={s.jobs?.filter((j) => j.task_id === t.id)} queued={s.job_queue?.filter((q) => q.task_id === t.id)} />}
       {waitsOpen && <WaitsPicker t={t} s={s} onClose={() => setWaitsOpen(false)} />}
-      {t.waiting_on_user_without_request && <UnfiledNeed t={t} compact />}
       {error && <p className="error-text">{error}</p>}
       {isOpen && <EdgeProgress value={(live ?? t.driver)?.progress} live={(live ?? t.driver)?.status === 'working'} />}
     </article>
-  );
-}
-
-/**
- * The task says it needs the user (its status summary, the director's last post, or needs_from_user) but no request is
- * open, so nothing shows under Needs response. One tap asks the director to file it or correct the task.
- */
-function UnfiledNeed({ t, compact = false }: { t: Task; compact?: boolean }) {
-  const { busy, error, run } = useAction();
-  const [asked, setAsked] = useState(false);
-  return (
-    <div className={`unfiled-need ${compact ? 'compact' : ''}`} title={compact && t.unfiled_need ? `It says: ${t.unfiled_need}` : undefined}>
-      <span className="unfiled-head">
-        <Icon name="inbox" size={16} /> {compact ? 'Says it needs you, nothing filed' : 'Says it needs you, but nothing was filed'}
-      </span>
-      {!compact && t.unfiled_need && <q className="small one-line">{t.unfiled_need}</q>}
-      <button className={`btn ${compact ? 'quiet small' : ''}`} disabled={busy || asked} onClick={() => void run(async () => { await api(`/api/tasks/${t.id}/ask-needs`, { method: 'POST' }); setAsked(true); })}>
-        {asked ? 'Asked the director' : compact ? 'Ask the director' : 'Ask the director what it needs'}
-      </button>
-      {error && <p className="error-text small">{error}</p>}
-    </div>
   );
 }
 
@@ -630,13 +624,13 @@ function statusLineOf(t: Task) {
  * Interject / Edit, the bell and the menu. `shot`: the latest preview as a large panel on the card's right (above the
  * rest on a phone), which Home turns on.
  */
-export function TaskHeadBody({ t, pid, agents, driverId, commands, reportCount = 0, shot, titleHref, onState, onEdit, onWaits, onAnother, canBeDiscussion }: { t: Task; pid: string; agents: Agent[]; driverId?: string | null; commands?: TaskDetail['commands']; reportCount?: number; shot?: Preview | null; titleHref?: string; onState: (s: TaskState) => void; onEdit: () => void; onWaits?: () => void; onAnother?: () => void; canBeDiscussion: boolean }) {
+export function TaskHeadBody({ t, pid, agents, driverId, commands, queue, reportCount = 0, shot, titleHref, onState, onEdit, onWaits, onAnother, canBeDiscussion }: { t: Task; pid: string; agents: Agent[]; driverId?: string | null; commands?: TaskDetail['commands']; queue?: TaskDetail['queue']; reportCount?: number; shot?: Preview | null; titleHref?: string; onState: (s: TaskState | null) => void; onEdit: () => void; onWaits?: () => void; onAnother?: () => void; canBeDiscussion: boolean }) {
   const statusLine = statusLineOf(t);
   const picture = hasThumb(shot);
   const main = (
     <>
         <div className="row task-head-meta">
-          <TaskStateTag state={t.state} />
+          <TaskStateTag state={t.state} stuck={!!t.stuck_since} />
           {t.kind !== 'discussion' && <ImportanceButton t={t} />}
           <span className="spacer" />
           {/* One line, right-aligned: "took 47 min · 2 min ago"; " ago" goes first when the row is narrow (styles.css). */}
@@ -667,7 +661,8 @@ export function TaskHeadBody({ t, pid, agents, driverId, commands, reportCount =
             From {reportCount} {reportCount === 1 ? 'report' : 'reports'}
           </button>
         )}
-        {OPEN.includes(t.state) && <TaskAgents agents={agents} driverId={driverId} pid={pid} />}
+        {OPEN.includes(t.state) && <TaskAgents agents={agents} driverId={driverId} pid={pid} hasJobs={!!(commands?.some(isJob) || queue?.length)} />}
+        {OPEN.includes(t.state) && <TaskJobs running={commands} queued={queue} />}
         {OPEN.includes(t.state) && <TaskCommands commands={commands} />}
     </>
   );
@@ -717,7 +712,7 @@ export function RunningTaskCard({ s, t: row }: { s: ProjectState; t: Task }) {
           go('p', pid, 'tasks', t.id);
         }}
       >
-        <TaskHeadBody t={t} pid={pid} agents={agents} driverId={t.driver?.id} shot={shot} titleHref={href('p', pid, 'tasks', t.id)} onWaits={() => setWaitsOpen(true)} onEdit={() => setEditing(true)} onAnother={t.became_task_at ? () => setAnother(true) : undefined} onState={setOverride} canBeDiscussion={!agents.length} />
+        <TaskHeadBody t={t} pid={pid} agents={agents} driverId={t.driver?.id} commands={s.jobs?.filter((j) => j.task_id === t.id)} queue={s.job_queue?.filter((q) => q.task_id === t.id)} shot={shot} titleHref={href('p', pid, 'tasks', t.id)} onWaits={() => setWaitsOpen(true)} onEdit={() => setEditing(true)} onAnother={t.became_task_at ? () => setAnother(true) : undefined} onState={setOverride} canBeDiscussion={!agents.length} />
       </header>
       {editing && <TaskEditor s={s} task={t} onClose={() => setEditing(false)} />}
       {waitsOpen && <WaitsPicker t={t} s={s} onClose={() => setWaitsOpen(false)} />}
@@ -732,6 +727,8 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
   const onTask = useRef<Set<string>>(new Set());
   const { data, error } = useLive<TaskDetail>(`/api/tasks/${taskId}`, (m) => (m.type === 'project' && m.projectId === pid) || (m.type === 'event' && onTask.current.has(m.agentId)));
   onTask.current = new Set((data?.agents ?? []).filter((a) => a.on_task || a.role_id === 'subagent').map((a) => a.id));
+  // Its history: the newest page, and older ones as the reader asks for them (threadpages.tsx).
+  const paged = useThreadPages(data);
   const [filter, setFilter] = useState<Filter>('all');
   const [editing, setEditing] = useState(false);
   const [waitsOpen, setWaitsOpen] = useState(false);
@@ -740,7 +737,7 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
   const [eraOpen, setEraOpen] = useState<Record<string, boolean>>({});
   const toggleEra = (id: string, open: boolean) => setEraOpen((m) => ({ ...m, [id]: open }));
   const [override, setOverride] = useState<TaskState | null>(null);
-  useEffect(() => setOverride(null), [data]);
+  useEffect(() => setOverride(null), [data?.task.state, data?.task.updated_at]);
   const [histOpen, toggleHist] = useFold('history', true);
   // Old URLs keep working: a discussion that became a task, or an old task id merged into one, goes to where it is now.
   const canonical = data && (data.task.id !== taskId || pageOf(data.task.kind) !== tab) ? href('p', pid, pageOf(data.task.kind), data.task.id) : null;
@@ -764,8 +761,8 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
   const directorName = root?.name ?? 'Director';
   const lines = [
     ...(data.origins ?? []).flatMap((o) => eraLines({ id: `o-${o.id}`, items: shown(o.timeline), all: o.timeline, origin: o, pid, s, directorName, open: eraOpen[`o-${o.id}`], toggle: toggleEra })),
-    ...(became ? eraLines({ id: 'own', items: shown(data.timeline.filter((i) => i.ts < became)), all: data.timeline.filter((i) => i.ts < became), pid, s, directorName, open: eraOpen.own, toggle: toggleEra }) : []),
-    ...withPeriodDividers(toThreadLines(shown(became ? data.timeline.filter((i) => i.ts >= became) : data.timeline), s, directorName, pinCtx(t.id, data.proposal)), data.periods),
+    ...(became ? eraLines({ id: 'own', items: shown(paged.items.filter((i) => i.ts < became)), all: paged.items.filter((i) => i.ts < became), pid, s, directorName, open: eraOpen.own, toggle: toggleEra }) : []),
+    ...withPeriodDividers(toThreadLines(shown(became ? paged.items.filter((i) => i.ts >= became) : paged.items), s, directorName, pinCtx(t.id, data.proposal)), data.periods),
   ];
   const working = root?.status === 'working' ? { name: root.name, line: root.status_line } : driver?.status === 'working' ? { name: driver.name, line: driver.status_line } : null;
   // Everyone on the task, with live status from the project state.
@@ -779,11 +776,23 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
   const driverLine = OPEN.includes(t.state) && <TaskAgents agents={liveAgents} driverId={driver?.id} pid={pid} />;
   const stripAgent = OPEN.includes(t.state) && <TaskAgents agents={liveAgents} driverId={driver?.id} pid={pid} max={1} />;
   // Jumps to the page's sections that exist, on the strip once the title card is scrolled away: one line, sideways if needed.
-  const hasReview = !!data.proposal || !!data.review?.items?.length || !!t.needs_from_user || !!t.waiting_on_user_without_request || (t.requests ?? []).some((r) => r.status === 'open');
+  const hasReview = !!data.proposal || !!data.review?.items?.length || !!t.needs_from_user || (t.requests ?? []).some((r) => r.status === 'open');
+  const hasStatus = !!data.discoveries?.length || (!closed && (!!liveAgents.length || !!data.commands?.length || !!data.status?.done_when?.length || !!data.status?.tile || hasThumb(t.thumb) || !!data.status?.median?.work_ms));
+  const hasPreviews = !!t.thumb || s.previews.some((p) => p.task_id === t.id);
   const jumps = (
     <nav className="title-strip-jumps" aria-label="Jump to">
+      {hasStatus && (
+        <button type="button" onClick={() => jumpTo('.tstat', { fold: 'task-status' })}>
+          Status
+        </button>
+      )}
+      {hasPreviews && (
+        <button type="button" onClick={() => jumpTo('.task-previews', { fold: 'task-previews' })}>
+          Previews
+        </button>
+      )}
       {hasReview && (
-        <button type="button" onClick={() => jumpTo('.prop-area, .needs-from-you, .unfiled-need, .now-needs')}>
+        <button type="button" onClick={() => jumpTo('.prop-area, .needs-from-you, .now-needs')}>
           Review
         </button>
       )}
@@ -821,8 +830,12 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
           </>
         }
       >
-        <TaskHeadBody t={t} pid={pid} agents={liveAgents} driverId={driver?.id} commands={data.commands} reportCount={data.reports?.length ?? 0} onWaits={() => setWaitsOpen(true)} onEdit={() => setEditing(true)} onAnother={became ? () => setAnother(true) : undefined} onState={setOverride} canBeDiscussion={!data.agents.length} />
+        <TaskHeadBody t={t} pid={pid} agents={liveAgents} driverId={driver?.id} commands={data.commands} queue={data.queue} reportCount={data.reports?.length ?? 0} onWaits={() => setWaitsOpen(true)} onEdit={() => setEditing(true)} onAnother={became ? () => setAnother(true) : undefined} onState={setOverride} canBeDiscussion={!data.agents.length} />
       </StickyHead>
+
+      {/* Needs response first, right under the title: the open requests (the one answered from the pinned proposal stays there). */}
+      {t.needs_from_user && <NeedsFromYou t={t} pid={pid} />}
+      <NeedsYou t={t} s={s} except={linkedRequestId(data.proposal)} />
 
       {/* Where it stands at a glance: worklist, latest status, Done when, evidence, time against similar tasks. */}
       <TaskStatus t={t} data={data} pid={pid} />
@@ -877,9 +890,6 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
       <ProposalArea proposal={data.proposal} taskId={t.id} pid={pid} s={s} />
       {/* Every preview of the task, its latest version first (previewlist.tsx); the pinned proposal's options stay above. */}
       <TaskPreviews s={s} taskId={t.id} exclude={(data.proposal?.items ?? []).map((i) => i.item_id)} />
-      {t.needs_from_user && <NeedsFromYou t={t} pid={pid} />}
-      {t.waiting_on_user_without_request && <UnfiledNeed t={t} />}
-      <NeedsYou t={t} s={s} except={linkedRequestId(data.proposal)} />
 
       {data.dashboard && (
         <a className="card task-dashboard-link" href={href('p', pid, 'dashboards', data.dashboard.id)}>
@@ -912,10 +922,11 @@ export function TaskPage({ s, taskId, tab }: { s: ProjectState; taskId: string; 
         }
         lines={lines}
         loaded
+        earlier={paged.earlier}
         working={filter === 'all' || filter === 'conversation' ? working : null}
         // The message box under the newest entry, always: Send asks without changing the work; while an agent works on
-        // the task, Interject beside it stops the work to re-evaluate (server: taskapi.ts sendThreadMessage).
-        second={t.state === 'active' && liveAgents.some((a) => a.status === 'working' || a.status === 'waiting') ? { label: 'Interject', empty: true, onSend: (text, attachments) => api(`/api/tasks/${t.id}/message`, { body: { text, attachments, interject: true } }) } : undefined}
+        // the task, Interject beside it puts the message ahead of the work, which keeps running (server: taskapi.ts).
+        second={t.state === 'active' && liveAgents.some((a) => a.status === 'working' || a.status === 'waiting') ? { label: 'Interject', onSend: (text, attachments) => api(`/api/tasks/${t.id}/message`, { body: { text, attachments, interject: true } }) } : undefined}
         empty={<div className="convo-empty">{filter === 'all' ? <p>Nothing said about this task yet. Ask the director anything about it here.</p> : <p>Nothing of this kind yet.</p>}</div>}
         placeholder={closed ? 'Message about this task' : 'Ask or tell the director about this task'}
         onSend={(text, attachments) => api(`/api/tasks/${t.id}/message`, { body: { text, attachments } })}
@@ -1008,7 +1019,7 @@ type TierRow = { id: string; name: string; model: string; effort: string };
  */
 function TierPicker({ t, startOpen = false, onDone }: { t: Task; startOpen?: boolean; onDone?: () => void }) {
   const [open, setOpen] = useState(startOpen);
-  const label = t.tier ? `${TIER_LABEL[t.tier] ?? t.tier} tier` : 'No tier yet';
+  const label = `${t.tier ? `${TIER_LABEL[t.tier] ?? t.tier} tier` : 'No tier yet'}${t.backend === 'gpt' ? ' · GPT' : t.backend === 'claude' ? ' · Claude' : ''}`;
   return (
     <div className="tier-pick">
       <p className="muted small task-tier">
@@ -1031,7 +1042,7 @@ function TierPicker({ t, startOpen = false, onDone }: { t: Task; startOpen?: boo
 }
 
 function TierChoices({ t, onDone }: { t: Task; onDone: () => void }) {
-  const { data } = useLive<{ tiers: TierRow[] }>('/api/tiers', (m) => m.type === 'projects');
+  const { data } = useLive<{ tiers: TierRow[]; gpt?: boolean }>('/api/tiers', (m) => m.type === 'projects');
   const { busy, error, run } = useAction();
   if (!data) return <p className="muted small">Loading the tiers…</p>;
   const pick = async (id: string) => {
@@ -1047,6 +1058,30 @@ function TierChoices({ t, onDone }: { t: Task; onDone: () => void }) {
         </button>
       ))}
       <span className="muted small">Agents cannot change the tier you set.</span>
+      {data.gpt && <ModelChoices t={t} onDone={onDone} />}
+      {error && <span className="error-text small">{error}</span>}
+    </div>
+  );
+}
+
+/** With GPT signed in: the model its builders run on (server/gptbuilder.ts), beside the tiers. */
+function ModelChoices({ t, onDone }: { t: Task; onDone: () => void }) {
+  const { busy, error, run } = useAction();
+  const cur = t.backend ?? null;
+  const pick = async (model: 'gpt' | 'claude' | null) => {
+    if (model === cur) return onDone();
+    if (await run(() => api(`/api/tasks/${t.id}/model`, { body: { model } }))) onDone();
+  };
+  const choices: [('gpt' | 'claude' | null), string][] = [[null, 'Project default'], ['claude', 'Claude'], ['gpt', 'GPT']];
+  return (
+    <div className="model-choices" role="group" aria-label="Set the model">
+      <span className="muted small">Model</span>
+      {choices.map(([v, label]) => (
+        <button key={label} className={`btn small ${v === cur ? 'on' : 'quiet'}`} disabled={busy} onClick={() => void pick(v)}>
+          {label}
+        </button>
+      ))}
+      <span className="muted small model-note">GPT builders get the same brief, tools, rules and checks; a builder already on it keeps its model.</span>
       {error && <span className="error-text small">{error}</span>}
     </div>
   );
@@ -1204,7 +1239,7 @@ function eraLines({ id, items, all, origin, pid, s, directorName, open, toggle }
 
 /**
  * The way to talk to the director about this task, on the title card and its strip: Interject while it is active (the
- * chat opens on this task in interject mode, with Pause the work), Message otherwise. A closed task is answered in its
+ * chat opens on this task in interject mode; the work keeps running), Message otherwise. A closed task is answered in its
  * history's own composer.
  */
 const TIER_LABEL: Record<string, string> = { light: 'Light', routine: 'Routine', skilled: 'Skilled', deep: 'Deep' };
@@ -1312,7 +1347,7 @@ function ChatButton({ t, compact = false }: { t: Task; compact?: boolean }) {
   );
 }
 
-function TaskHeadActions({ t, tokens, onEdit, onAnother, onState, canBeDiscussion, onWaits }: { t: Task; tokens: string | null; onWaits?: () => void; onEdit: () => void; onAnother?: () => void; onState: (s: TaskState) => void; canBeDiscussion: boolean }) {
+function TaskHeadActions({ t, tokens, onEdit, onAnother, onState, canBeDiscussion, onWaits }: { t: Task; tokens: string | null; onWaits?: () => void; onEdit: () => void; onAnother?: () => void; onState: (s: TaskState | null) => void; canBeDiscussion: boolean }) {
   const { busy, error, act, move, toDiscussion } = useTaskActions(t, onState);
   // A running task has one control, Interject (it stops the work; empty, it just stops): no separate Interrupt.
   const primary = t.state === 'active' ? null : primaryAction(t.state);
@@ -1333,22 +1368,32 @@ function TaskHeadActions({ t, tokens, onEdit, onAnother, onState, canBeDiscussio
           </button>
         )}
         <ChatButton t={t} />
+        {/* Poke: stop the agent's turn and resume it with a note (server/watchdog.ts pokeTask): a button when Stuck, else in the menu. */}
+        {t.state === 'active' && !!t.stuck_since && (
+          <button className="btn primary" disabled={busy} onClick={() => act('poke')} title="Stop its turn and resume it with a note">
+            <Icon name="refresh" size={16} /> Poke
+          </button>
+        )}
         <button className="btn quiet" onClick={onEdit}>
           <Icon name="edit" size={16} /> Edit
         </button>
         <span className="spacer" />
-        {/* Tokens its agents used (server/usage.ts), muted, beside the menu. */}
-        {tokens && <span className="muted small task-head-tokens">{tokens}</span>}
+        {/* Work tokens (server/usage.ts) and the builder's starting size, muted, beside the menu. */}
+        {tokens && (
+          <span className="muted small task-head-tokens" title={t.resent ? `Context re-sent: ${compactNumber(t.resent)}` : undefined}>
+            {tokens}
+            {t.start_context ? `, start ${compactNumber(t.start_context)}` : ''}
+          </span>
+        )}
         <BellButton t={t} />
         <Menu
           label="More actions"
           items={[
+            t.state === 'active' && t.kind !== 'discussion' && !t.stuck_since && { label: 'Poke', onSelect: () => act('poke') },
             t.state === 'scheduled' && { label: 'Unschedule', onSelect: () => act('unschedule') },
             t.state === 'paused' && { label: 'Schedule', onSelect: () => act('approve') },
             t.kind !== 'discussion' && { label: 'Importance…', onSelect: () => setImportance(true) },
             t.kind !== 'discussion' && { label: 'Tier…', onSelect: () => setTier(true) },
-            // Review is opt-in (server/builder.ts isRisky): only a task marked here is reviewed before it lands.
-            isOpen && t.kind !== 'discussion' && { label: t.risky === 1 ? '✓ Review before it lands' : 'Review before it lands', onSelect: () => void api(`/api/tasks/${t.id}/review`, { body: { on: t.risky !== 1 } }).catch(() => {}) },
             isOpen && { label: 'Move up', onSelect: () => move('up') },
             isOpen && { label: 'Move down', onSelect: () => move('down') },
             isOpen && { label: 'Move to top', onSelect: () => move('top') },
@@ -1378,7 +1423,8 @@ export function toThreadLines(items: TimelineItem[], s: ProjectState, directorNa
     if (run.length) lines.push({ type: 'node', key: `auto-${run[0].id}`, ts: run[0].created_at, node: <AutoAllowedGroup items={run} /> });
     run = [];
   };
-  for (const i of items) {
+  for (const raw of items) {
+    const i = expandedItem(raw);
     const auto = autoOf(i);
     if (auto) {
       run.push(auto);
@@ -1386,9 +1432,34 @@ export function toThreadLines(items: TimelineItem[], s: ProjectState, directorNa
     }
     flush();
     lines.push(threadLine(i, s, directorName, pid, pin));
+    // A long one a page cut: the whole of it on request.
+    if (i.truncated && i.full) lines.push({ type: 'node', key: `${i.key}-all`, ts: i.ts, node: <ShowAll path={i.full} /> });
   }
   flush();
   return lines;
+}
+
+/**
+ * A paused task's pause as one thread line: who paused it and why (server/tasks.ts pauseView), and Resume. `named`: in
+ * the project chat log, where the line names the task.
+ */
+export function PauseLine({ t, named = false }: { t: Task; named?: boolean }) {
+  const { busy, error, run } = useAction();
+  if (!t.pause) return null;
+  return (
+    <div className="msg-system pause-line" data-key={t.pause.key}>
+      <span>
+        {named && <a href={href('p', t.project_id, 'tasks', t.id)}>{t.title}</a>}
+        {named && ': '}
+        {t.pause.text}
+        {error && <span className="error-text"> {error}</span>}
+      </span>
+      <button className="btn primary small" disabled={busy} onClick={() => void run(() => api(`/api/tasks/${t.id}/resume`, { method: 'POST', body: {} }))}>
+        <Icon name="play" size={16} /> Resume
+      </button>
+      <time title={clock(t.pause.ts)}>{shortWhen(t.pause.ts)}</time>
+    </div>
+  );
 }
 
 function threadLine(i: TimelineItem, s: ProjectState, directorName: string, pid: string, pin?: PinCtx): ThreadLine {
@@ -1399,7 +1470,12 @@ function threadLine(i: TimelineItem, s: ProjectState, directorName: string, pid:
       // A proposed conclusion in an open discussion: Conclude closes it with this text and the director plans the work.
       return { type: 'reply', key: i.key, ts: i.ts, text: i.body, name: i.name || directorName, action: i.conclude ? <ConcludeButton task={i.conclude.task} message={i.conclude.message} /> : undefined };
     }
-    if (i.type === 'state') return { type: 'system', key: i.key, ts: i.ts, text: i.body };
+    if (i.type === 'state') {
+      // The pause the task is in now: who paused it and why, with Resume in place.
+      const paused = s.tasks.find((t) => t.pause?.key === i.key);
+      if (paused) return { type: 'node', key: i.key, ts: i.ts, node: <PauseLine t={paused} /> };
+      return { type: 'system', key: i.key, ts: i.ts, text: i.body };
+    }
     if (i.type === 'change') return { type: 'node', key: i.key, ts: i.ts, node: <ChangeCard body={i.body} ts={i.ts} projectId={pid} /> };
     // A discussion about a Spec entry: the entry as it read at the start, and the edits the director proposed (specdiscuss.tsx).
     if (i.type === 'spec') return { type: 'node', key: i.key, ts: i.ts, node: <SnapshotCard body={i.body} ts={i.ts} /> };

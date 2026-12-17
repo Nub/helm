@@ -1,12 +1,15 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import fastifyStatic from '@fastify/static';
+import { immutableArtifact } from './etag.ts';
 import Fastify from 'fastify';
 import { registerApi } from './api.ts';
 import { APP_ROOT, ARTIFACT_DIR, config } from './config.ts';
 import { registerNotifyApi } from './notifyapi.ts';
 import { registerClockApi } from './clockapi.ts';
 import { registerWeb } from './web.ts';
+import { registerSites } from './sitesweb.ts';
+import { registerHostData } from './hostdataweb.ts';
 import { startDiskGuard, stopDiskGuard } from './disk.ts';
 import { tellDirector } from './agents.ts';
 import { setSessionNotifier } from './sessions.ts';
@@ -30,6 +33,10 @@ export async function startWeb(split: boolean): Promise<() => Promise<void>> {
   registerApi(app);
   registerNotifyApi(app);
   registerClockApi(app);
+  // Hosted sites (sitesweb.ts): /sites/ behind the guard, its files at /site-files/ by key.
+  registerSites(app);
+  // Host transfers (hostdataweb.ts): code bundles and job outputs at /hostdata/, by the job's key, outside the guard.
+  registerHostData(app);
 
   // Files agents posted as previews. HTML previews are agent-written, so they
   // are served sandboxed: they cannot read the Helm session or call its API.
@@ -37,9 +44,12 @@ export async function startWeb(split: boolean): Promise<() => Promise<void>> {
     root: ARTIFACT_DIR,
     prefix: '/artifacts/',
     decorateReply: false,
-    setHeaders(reply) {
+    setHeaders(reply: any, path: string) {
       reply.header('content-security-policy', "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:");
       reply.header('x-content-type-options', 'nosniff');
+      // A preview's files are named for the post that made them and never rewritten (store.ts addPreview): the
+      // browser keeps them for a year without asking again.
+      if (dirname(path) === ARTIFACT_DIR && immutableArtifact(path)) reply.header('cache-control', 'private, max-age=31536000, immutable');
     },
   });
 

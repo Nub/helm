@@ -634,6 +634,8 @@ export function SpecPage({ s, focus }: { s: ProjectState; focus?: string }) {
             <button className="link" aria-pressed={view === 'full'} onClick={() => setView(view === 'page' ? 'full' : 'page')} title={view === 'page' ? 'Every entry with its tools' : 'The Spec on one page'}>
               {view === 'page' ? 'Full view' : 'One page'}
             </button>
+            {' · '}
+            <a href={href('p', pid, 'glossary')}>Glossary</a>
           </div>
         )}
         <AdherenceLink pid={pid} />

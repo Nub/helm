@@ -7,7 +7,7 @@ import { dateTime } from './time';
 
 export type DiskLevel = 'ok' | 'warning' | 'critical';
 export type Filesystem = { dev: number; holds: { label: string; path: string }[]; size: number; free: number; level: DiskLevel; warning: number; critical: number };
-export type DiskSettings = { warnPercent: number; warnGB: number; criticalPercent: number; criticalGB: number };
+export type DiskSettings = { warnPercent: number; warnGB: number; criticalPercent: number; criticalGB: number; compileCacheGB: number };
 export type DiskStatus = {
   level: DiskLevel;
   full: { at: number; what: string; message: string } | null;
@@ -15,6 +15,8 @@ export type DiskStatus = {
   filesystems: Filesystem[];
   settings: DiskSettings;
   blocked: boolean;
+  /** The janitor's last sweep (server/janitor.ts). */
+  sweep: { at: number; freed: number; worktrees: number; build: number; tmp: number; pressure: boolean } | null;
 };
 
 const GB = 1e9;
@@ -65,7 +67,7 @@ export function DiskBanner({ s }: { s: DiskStatus | null }) {
 export type UsageEntry = {
   path: string;
   label: string;
-  kind: 'project' | 'worktree' | 'artifact' | 'install' | 'tmp' | 'dashboards' | 'release';
+  kind: 'project' | 'worktree' | 'artifact' | 'install' | 'tmp' | 'dashboards' | 'release' | 'testbuild' | 'site' | 'cache';
   bytes: number | null;
   computedAt: number | null;
   measuring: boolean;
@@ -125,6 +127,7 @@ function EntryRow({ e, onChanged }: { e: UsageEntry; onChanged?: () => void }) {
     }
   }
   if (e.artifactKind) tags.push([e.disposable ? 'st-done' : '', `${e.artifactKind}${e.disposable ? ', disposable' : ''}`]);
+  if (e.kind === 'cache' && e.note) tags.push(['', e.note]);
   return (
     <li className="disk-row">
       <div className="disk-row-head">
@@ -152,7 +155,7 @@ const bySize = (a: UsageEntry, b: UsageEntry) => (b.bytes ?? -1) - (a.bytes ?? -
 function Settings({ s, onSaved }: { s: DiskSettings; onSaved: () => void }) {
   const [v, setV] = useState(s);
   const { busy, error, run } = useAction();
-  useEffect(() => setV(s), [s.warnGB, s.warnPercent, s.criticalGB, s.criticalPercent]);
+  useEffect(() => setV(s), [s.warnGB, s.warnPercent, s.criticalGB, s.criticalPercent, s.compileCacheGB]);
   const changed = JSON.stringify(v) !== JSON.stringify(s);
   const field = (k: keyof DiskSettings, unit: string) => (
     <label className="disk-field">
@@ -179,6 +182,11 @@ function Settings({ s, onSaved }: { s: DiskSettings; onSaved: () => void }) {
         {field('criticalGB', 'GB')}
       </div>
       <p className="muted small">Helm stops starting agents and updates, tells the directors to stop builds and clean up, and notifies you. It lifts by itself when space returns.</p>
+      <div className="disk-settings-row">
+        <span>Compile caches, all projects</span>
+        {field('compileCacheGB', 'GB')}
+      </div>
+      <p className="muted small">One cap on the shared Rust compile caches on this machine, shared out by project: those with a builder running get the most, idle ones 2 GB. Idle caches are trimmed first when space runs low.</p>
       <div className="row wrap">
         <button className="btn primary" disabled={!changed || busy} onClick={() => run(async () => (await api('/api/disk/settings', { method: 'PUT', body: v }), onSaved()))}>
           Save
@@ -320,6 +328,7 @@ export function DiskPage() {
       {s.filesystems.map((f) => (
         <FsCard key={f.dev} f={f} />
       ))}
+      <SweepLine s={s.sweep} />
 
       <h2>Projects</h2>
       {projects.map((p) => (
@@ -367,6 +376,18 @@ export function DiskPage() {
   );
 }
 
+/** The janitor's last sweep: idle worktrees, build output and old temporary files, removed hourly. */
+function SweepLine({ s }: { s: DiskStatus['sweep'] }) {
+  if (!s) return <p className="muted small">Cleaned up every hour; no sweep yet.</p>;
+  const n = (k: number, one: string) => (k ? `${k} ${one}${k === 1 ? '' : 's'}` : '');
+  const what = [n(s.worktrees, 'worktree'), n(s.build, 'build folder'), n(s.tmp, 'temporary item')].filter(Boolean).join(', ');
+  return (
+    <p className="muted small">
+      Last cleanup {dateTime(s.at)}: {what ? `${bytes(s.freed)} freed (${what})` : 'nothing idle to remove'}
+    </p>
+  );
+}
+
 /** Agents' history (server/historyreduce.ts): its size in the database and its index, and the last daily reduction. */
 type HistoryState = { events: number; bytes: number; indexBytes: number | null; last: { at: number; results: number; calls: number; bytesBefore: number; bytesAfter: number } | null };
 function HistoryLine({ h }: { h: HistoryState }) {
@@ -388,23 +409,5 @@ function HistoryLine({ h }: { h: HistoryState }) {
         </ul>
       </div>
     </>
-  );
-}
-
-/** The Disk line on the Helm page. */
-export function DiskSummary() {
-  const s = useDiskStatus().data;
-  if (!s) return null;
-  const f = worstFs(s);
-  return (
-    <a className="card disk-summary" href={href('system', 'disk')}>
-      <Icon name="disk" />
-      <span>
-        <strong>Disk</strong>
-        <span className="muted small">{f ? `${bytes(f.free)} free of ${bytes(f.size)}` : 'Not measured yet'}</span>
-      </span>
-      {s.level !== 'ok' && <Tag tone={LEVEL_TAG[s.level][0]}>{LEVEL_TAG[s.level][1]}</Tag>}
-      <Icon name="chevron" />
-    </a>
   );
 }

@@ -72,7 +72,7 @@ git config user.email lutest@localhost
 git config user.name lutest
 commit() { git add -A && git commit -qm "$1" && git rev-parse HEAD; }
 git checkout -q -b lu-web lu-b
-sed -i 's|<h1 className="page-title">Helm</h1>|<h1 className="page-title">Helm</h1>{/* lutest web change */}|' web/src/update.tsx
+echo "// lutest web change" >>web/src/update.tsx
 commit "web-only change" >/dev/null
 git checkout -q -b lu-run lu-web
 echo "// lutest runner change" >>server/tools.ts
@@ -81,7 +81,7 @@ git checkout -q -b lu-run2 lu-run
 echo "// lutest runner change 2" >>server/tools.ts
 commit "runner change 2" >/dev/null
 git checkout -q -b lu-run2web lu-run2
-sed -i 's|{/\* lutest web change \*/}|{/* lutest web change on run2 */}|' web/src/update.tsx
+sed -i "s|^// lutest web change\$|// lutest web change on run2|" web/src/update.tsx
 commit "web-only change on runner 2" >/dev/null
 git checkout -q -b lu-run3 lu-run2
 echo "// lutest runner change 3" >>server/tools.ts
@@ -153,7 +153,7 @@ Wants=$W
 [Service]
 $envs
 ExecStart=/run/current-system/sw/bin/bash $start runner
-Restart=on-failure
+Restart=always
 RestartSec=3
 KillMode=mixed
 TimeoutStopSec=30
@@ -166,7 +166,9 @@ StartLimitIntervalSec=0
 [Service]
 $envs
 ExecStart=/run/current-system/sw/bin/bash $start web
-Restart=on-failure
+Restart=always
+SuccessExitStatus=78
+RestartPreventExitStatus=78
 RestartSec=1
 EOF
 }
@@ -368,13 +370,13 @@ ok "an adopt status left waiting by a reboot is closed by the next adopt run, so
 
 # 3. web-only update with an agent mid-turn
 api -d '{"text":"DEMO: start the work."}' "$url/api/projects/$project/message" >/dev/null
-wait_for 60 "the engineer working" bash -c "[ \"\$(curl -s -H 'cookie: $cookie' $url/api/projects/$project | jq -r '[.agents[] | select(.name == \"Login engineer\")] | last | .status')\" = working ]"
+wait_for 60 "the engineer working" bash -c "[ \"\$(curl -s -H 'cookie: $cookie' $url/api/projects/$project | jq -r '[.agents[] | select(.parent_id != null)] | last | .status')\" = working ]"
 pid=$(runner_pid)
 lu update lu-web || fail "web-only update"
 [ "$(jq -r .agents "$live/status.json")" = keep ] || fail "the update was not web-only"
 [ "$(runner_pid)" = "$pid" ] || fail "the runner restarted during a web-only update"
 login
-wait_for 90 "the engineer to finish" bash -c "[ \"\$(curl -s -H 'cookie: $cookie' $url/api/projects/$project | jq -r '[.agents[] | select(.name == \"Login engineer\")] | last | .status')\" = done ]"
+wait_for 90 "the engineer to finish" bash -c "[ \"\$(curl -s -H 'cookie: $cookie' $url/api/projects/$project | jq -r '[.agents[] | select(.parent_id != null)] | last | .status')\" = done ]"
 case "$(statuses)" in *interrupted*|*error*) fail "an agent was interrupted: $(statuses)" ;; esac
 ok "web-only update: only the web service restarted (runner pid $pid kept); the agent mid-turn finished undisturbed"
 
@@ -537,7 +539,7 @@ ok "a broken web-only build: rolled back by itself, runner untouched"
 lu update lu-web >/dev/null 2>&1 || true # lu-web has a different runner: a runner update (no agents working: immediate)
 [ "$(health | jq -r .rev)" = "$(git -C "$T/src" rev-parse lu-web)" ] || fail "not on lu-web"
 git -C "$T/src" checkout -q -b lu-web2 lu-web
-sed -i 's|{/\* lutest web change \*/}|{/* lutest web change 2 */}|' "$T/src/web/src/update.tsx"
+sed -i "s|^// lutest web change\$|// lutest web change 2|" "$T/src/web/src/update.tsx"
 git -C "$T/src" commit -qam "web-only change 2"
 pid=$(runner_pid)
 lu update lu-web2 || fail "web-only update 2"

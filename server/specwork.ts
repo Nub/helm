@@ -20,15 +20,19 @@ import { bodyError, placementError, summaryError } from './speclimits.ts';
  *   a card the user applies (propose_doc_edit for an entry, propose_spec_entries for a new one).
  * - Create: for a project with no Spec (or an imported one): the director maps the project and proposes entries,
  *   part by part (propose_spec_entries); the user accepts or drops each, and accepted ones are written as theirs.
+ * - Shrink: keep the Spec minimal. The director merges overlapping entries, cuts what is done-and-obvious or no
+ *   longer true, and shortens text, each as an edit card the user applies (propose_doc_edit; drop: true cuts one).
+ *   Helm asks the director to run one when the Spec grew by about 10 entries or 20% since the last pass (shrinkNote).
  * The user's Stop sets spec_work.stop; the next post's result tells the director to end there. Continue clears it.
  */
 
-export const SPEC_MODES = ['review', 'revise', 'create'] as const;
+export const SPEC_MODES = ['review', 'revise', 'create', 'shrink'] as const;
 export type SpecMode = (typeof SPEC_MODES)[number];
 export const FINDING_KINDS = ['match', 'gap', 'disagree'] as const;
 export type FindingKind = (typeof FINDING_KINDS)[number];
 
-const TITLE: Record<SpecMode, string> = { review: 'Spec review', revise: 'Spec revise', create: 'Create the Spec' };
+const TITLE: Record<SpecMode, string> = { review: 'Spec review', revise: 'Spec revise', create: 'Create the Spec', shrink: 'Shrink the Spec' };
+const DIRECTOR = (name: string): Author => ({ author: 'director', name });
 const USER: Author = { author: 'user', name: 'You' };
 const HELM: Author = { author: 'system', name: 'Helm' };
 const OWNER: Editor = { author: 'user', name: 'You' };
@@ -46,6 +50,8 @@ export function openSpecWork(projectId: string, mode: SpecMode): Row | undefined
 }
 
 const entryCount = (projectId: string) => Number(get(`SELECT COUNT(*) AS n FROM docs WHERE project_id = ? AND kind IN (${STEERABLE.map(() => '?').join(',')})`, projectId, ...STEERABLE)?.n ?? 0);
+/** Entries in force (not dropped): what a Shrink pass measures. */
+export const liveEntries = (projectId: string) => Number(get(`SELECT COUNT(*) AS n FROM docs WHERE project_id = ? AND status != 'dropped' AND kind IN (${STEERABLE.map(() => '?').join(',')})`, projectId, ...STEERABLE)?.n ?? 0);
 
 /** The units a Review goes through, in reading order: sections holding entries, then the entries with no section. */
 export function reviewUnits(projectId: string, focus = ''): { id: string; name: string; docs: Row[] }[] {
@@ -84,8 +90,9 @@ export function reviewProgress(w: Row): { total: number; done: number; next: { i
 export function startSpecWork(
   projectId: string,
   mode: SpecMode,
-  input: { ask?: string; section?: string; findings?: string[] } = {},
+  input: { ask?: string; section?: string; findings?: string[]; by?: Author } = {},
 ): { discussion: Row; created: boolean; first: string } | { error: string } {
+  const by = input.by ?? USER;
   if (!SPEC_MODES.includes(mode)) return { error: `Mode is one of ${SPEC_MODES.join(', ')}.` };
   const ask = (input.ask ?? '').trim().slice(0, 2000);
   const findings = (input.findings ?? []).length ? all(`SELECT * FROM spec_items WHERE project_id = ? AND id IN (${input.findings!.map(() => '?').join(',')}) AND kind IN ('gap','disagree')`, projectId, ...input.findings!) : [];
@@ -96,7 +103,7 @@ export function startSpecWork(
     if ('error' in r) return { error: r.error };
     focus = r.section.id;
   }
-  if (mode === 'review' && !entryCount(projectId)) return { error: 'The Spec has no entries to review yet: use Create.' };
+  if ((mode === 'review' || mode === 'shrink') && !entryCount(projectId)) return { error: `The Spec has no entries to ${mode} yet: use Create.` };
   const open = openSpecWork(projectId, mode);
   if (open && !findings.length && !ask && !focus) return { discussion: open, created: false, first: '' };
   const tree = sectionTree(projectId);
@@ -104,14 +111,16 @@ export function startSpecWork(
   const first =
     mode === 'review'
       ? `Review the Spec${where} against the project, one section at a time.`
+      : mode === 'shrink'
+        ? `Shrink the Spec${where}: merge overlapping entries, cut what is done-and-obvious or no longer true, and shorten the text.${ask ? ` ${ask}` : ''}`
       : mode === 'create'
         ? ask || 'Build a Spec for this project from what is here.'
         : findings.length
           ? `Revise the Spec from ${findings.length === 1 ? 'this Review finding' : `these ${findings.length} Review findings`}.${ask ? ` ${ask}` : ''}`
           : ask || `Revise the Spec${where}.`;
   const discussion = tx(() => {
-    const d = createDiscussion(projectId, { title: `${TITLE[mode]}${focus ? `: ${tree.byId.get(focus)?.name}` : ''}`.slice(0, 140), summary: '', origin: 'user' }, USER);
-    run('INSERT INTO spec_work (discussion_id, project_id, mode, focus, ask, created_at) VALUES (?,?,?,?,?,?)', d.id, projectId, mode, focus, ask, now());
+    const d = createDiscussion(projectId, { title: `${TITLE[mode]}${focus ? `: ${tree.byId.get(focus)?.name}` : ''}`.slice(0, 140), summary: '', origin: by.author === 'user' ? 'user' : 'director' }, by);
+    run('INSERT INTO spec_work (discussion_id, project_id, mode, focus, ask, entries, created_at) VALUES (?,?,?,?,?,?,?)', d.id, projectId, mode, focus, ask, liveEntries(projectId), now());
     if (findings.length) {
       run(`UPDATE spec_items SET status = 'picked', result = ?, decided_at = ? WHERE id IN (${findings.map(() => '?').join(',')})`, d.id, now(), ...findings.map((f) => f.id));
       addTaskMessage(d, HELM, `Picked from the Review:\n${findings.map((f) => `- ${f.kind === 'gap' ? 'Gap' : 'Disagrees'}${f.section ? ` (${f.section})` : ''}: ${f.text}`).join('\n')}`, 'state');
@@ -323,6 +332,15 @@ function briefFor(d: Row, w: Row): string {
       `For a disagreement between the Spec and the code, ask the user in the thread: change the Spec (an edit card) or change the code. Code changes become tasks: list them in the conclusion you propose (task_post conclude: true) once the cards are decided.`,
     ].join('\n\n');
   }
+  if (w.mode === 'shrink') {
+    const n = liveEntries(d.project_id);
+    return [
+      `This is a Spec Shrink: make the Spec minimal without losing anything that must be true.${where} It has ${n} entr${n === 1 ? 'y' : 'ies'} in force.${w.ask ? ` Asked: ${w.ask}` : ''}`,
+      `Read it whole (list_docs full: true). Look for: entries that overlap or say the same thing (merge: one entry keeps the combined text, the others are cut); entries that are done and obvious from the product, or no longer true (cut); text longer than it needs to be (shorten: keep what must be true, drop history, rationale and detail the code shows).`,
+      `Each change is an edit card in this discussion (discussion ${d.id}): propose_doc_edit with the new summary or text, or drop: true to cut an entry; the rationale says merge, cut or shorten and why. Meaning stays the same: say so, so the user can apply as wording only. Go section by section; post a short note in the thread (task_post) before each section's cards. The user applies or declines each card.`,
+      `At the end, post the count before and after in the thread and propose the conclusion (task_post conclude: true).`,
+    ].join('\n\n');
+  }
   const n = entryCount(d.project_id);
   return [
     `This is a Spec Create the user started: build the project's Spec from what is here (it has ${n} entr${n === 1 ? 'y' : 'ies'} now).${w.ask ? ` They said: ${w.ask}` : ''}`,
@@ -342,6 +360,47 @@ export function specWorkExtras(d: Row): { attrs: string; context: string } | nul
   const first = Number(get("SELECT COUNT(*) AS n FROM task_messages WHERE task_id = ? AND author = 'user' AND kind = 'message'", d.id)?.n ?? 0) <= 1;
   const attrs = ` spec-work="${w.mode}"`;
   return { attrs, context: first ? `\n\n<spec-work mode="${w.mode}" discussion="${d.id}">\n${briefFor(d, w)}\n</spec-work>` : '' };
+}
+
+// ---------- Shrink: when the Spec grew ----------
+
+/** Growth since the last Shrink pass that asks for another: about 10 entries, or 20% (at least 3). */
+export function shrinkDue(base: number, now_: number): boolean {
+  const grown = now_ - base;
+  return grown >= 10 || (base > 0 && grown >= Math.max(3, base * 0.2));
+}
+
+/** The entries in force after the last Shrink pass (its start count less the cuts applied in it), or 0 with none. */
+export function shrinkBase(projectId: string): { base: number; at: number } {
+  const w = get("SELECT * FROM spec_work WHERE project_id = ? AND mode = 'shrink' ORDER BY created_at DESC LIMIT 1", projectId);
+  if (!w) return { base: 0, at: 0 };
+  const cut = Number(get("SELECT COUNT(*) AS n FROM doc_proposals WHERE discussion_id = ? AND status = 'applied' AND changes LIKE '%\"status\":\"dropped\"%'", w.discussion_id)?.n ?? 0);
+  return { base: Math.max(0, Number(w.entries ?? 0) - cut), at: Number(w.created_at) };
+}
+
+/**
+ * At the end of a director's turn: when the Spec grew enough since the last Shrink pass and none is open, the note
+ * asking it to run one. Said once per growth step (projects.shrink_noted holds the count it was said at).
+ */
+export function shrinkNote(projectId: string): string | null {
+  if (openSpecWork(projectId, 'shrink')) return null;
+  const n = liveEntries(projectId);
+  const { base, at } = shrinkBase(projectId);
+  if (!shrinkDue(base, n)) return null;
+  const p = get('SELECT shrink_noted, shrink_noted_at FROM projects WHERE id = ?', projectId);
+  const noted = Number(p?.shrink_noted ?? 0);
+  if (noted && Number(p?.shrink_noted_at ?? 0) > at && !shrinkDue(noted, n)) return null;
+  run('UPDATE projects SET shrink_noted = ?, shrink_noted_at = ? WHERE id = ?', n, now(), projectId);
+  return `<helm-note kind="spec-size">The Spec has ${n} entries in force, ${base ? `up from ${base} after the last Shrink pass` : 'and has never been shrunk'}. Keep it minimal: start a Shrink pass with start_spec_shrink when nothing more urgent waits.</helm-note>`;
+}
+
+/** The director starts a Shrink pass itself: the discussion and its brief, returned rather than sent. */
+export function startShrink(director: Row, ask = ''): { discussion: Row; brief: string } | { error: string } {
+  const res = startSpecWork(director.project_id, 'shrink', { ask, by: DIRECTOR(director.name) });
+  if ('error' in res) return res;
+  const d = res.discussion;
+  if (res.created) addTaskMessage(d, DIRECTOR(director.name), res.first);
+  return { discussion: d, brief: briefFor(d, getSpecWork(d.id)!) };
 }
 
 // ---------- import: one question ----------

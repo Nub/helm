@@ -16,5 +16,361 @@
   "p95": 6.9,
   "max": 12.2
  },
- "queries": 270
+ "queries": 270,
+ "relevance": {
+  "measured_at": "2026-12-09",
+  "model": "all-MiniLM-L6-v2 (int8 ONNX, onnxruntime-web WASM, 4 threads)",
+  "rows": 44340,
+  "embed_s": 301.9,
+  "vectors_mb": 18.2,
+  "paraphrase_top5": {
+   "words": 4,
+   "blended": 17,
+   "of": 17
+  },
+  "words_top5": {
+   "words": 10,
+   "blended": 10,
+   "of": 10
+  },
+  "cases": [
+   {
+    "q": "store passwords and API tokens safely",
+    "want": "disc_dd14142ba7",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "draw circles and notes on screenshots to say what to change",
+    "want": "task_8d2e549489",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "a running task where the agent has silently stopped working",
+    "want": "task_c145f7ba27",
+    "kind": "paraphrase",
+    "also": [
+     "task_bafb6c9854",
+     "doc_e7ba9d69eb",
+     "doc_c276d426fb"
+    ]
+   },
+   {
+    "q": "smaller prompts for the expensive models",
+    "want": "task_85ac8bd175",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "the user has to do something but never hears about it",
+    "want": "task_faff5ef929",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "compiler cache for rust builds on agents",
+    "want": "task_9d04cf7638",
+    "kind": "paraphrase",
+    "also": [
+     "task_7339a7e526"
+    ]
+   },
+   {
+    "q": "time spent waiting for me should not count as how long a task took",
+    "want": "task_c4482c00d3",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "copying a large repo to the windows machine gets stuck",
+    "want": "task_57f70ecdff",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "a test breaks depending on what day it is",
+    "want": "task_355fefd19a",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "side by side images of different sizes",
+    "want": "task_7f4a071faa",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "the keyboard covers the text field on my phone",
+    "want": "task_40179ab3e0",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "what I was writing vanished when I closed the window",
+    "want": "task_b15fcdc5d9",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "stop agents from filling up the hard drive",
+    "want": "task_743f513157",
+    "kind": "paraphrase",
+    "also": [
+     "doc_20b788dbdc"
+    ]
+   },
+   {
+    "q": "repeat a job every week automatically",
+    "want": "task_e01d1f9317",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "who is allowed to log in and what they may do",
+    "want": "disc_f52b39a23b",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "how much time agents spend looking through the codebase",
+    "want": "task_779ccccb70",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "skip the password when the oauth proxy already signed me in",
+    "want": "task_b5c6758696",
+    "kind": "paraphrase"
+   },
+   {
+    "q": "secrets vault",
+    "want": "disc_dd14142ba7",
+    "kind": "words"
+   },
+   {
+    "q": "annotate preview images",
+    "want": "task_8d2e549489",
+    "kind": "words"
+   },
+   {
+    "q": "watchdog running tasks",
+    "want": "task_c145f7ba27",
+    "kind": "words"
+   },
+   {
+    "q": "disk guard",
+    "want": "task_743f513157",
+    "kind": "words"
+   },
+   {
+    "q": "recurring tasks",
+    "want": "task_e01d1f9317",
+    "kind": "words"
+   },
+   {
+    "q": "glossary suggestions",
+    "want": "task_c26d4171d0",
+    "kind": "words"
+   },
+   {
+    "q": "sccache",
+    "want": "task_9d04cf7638",
+    "kind": "words"
+   },
+   {
+    "q": "prompt trial",
+    "want": "task_85ac8bd175",
+    "kind": "words"
+   },
+   {
+    "q": "dashboards tiles",
+    "want": "task_032f80b520",
+    "kind": "words"
+   },
+   {
+    "q": "drafts survive",
+    "want": "task_b15fcdc5d9",
+    "kind": "words"
+   }
+  ],
+  "results": [
+   {
+    "q": "store passwords and API tokens safely",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 400.4
+   },
+   {
+    "q": "draw circles and notes on screenshots to say what to change",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 17
+   },
+   {
+    "q": "a running task where the agent has silently stopped working",
+    "kind": "paraphrase",
+    "words": 1,
+    "blended": 1,
+    "ms": 22.3
+   },
+   {
+    "q": "smaller prompts for the expensive models",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 13.6
+   },
+   {
+    "q": "the user has to do something but never hears about it",
+    "kind": "paraphrase",
+    "words": 1,
+    "blended": 1,
+    "ms": 22
+   },
+   {
+    "q": "compiler cache for rust builds on agents",
+    "kind": "paraphrase",
+    "words": 1,
+    "blended": 1,
+    "ms": 16.8
+   },
+   {
+    "q": "time spent waiting for me should not count as how long a task took",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 13.9
+   },
+   {
+    "q": "copying a large repo to the windows machine gets stuck",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 14.6
+   },
+   {
+    "q": "a test breaks depending on what day it is",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 21.8
+   },
+   {
+    "q": "side by side images of different sizes",
+    "kind": "paraphrase",
+    "words": 1,
+    "blended": 1,
+    "ms": 14.4
+   },
+   {
+    "q": "the keyboard covers the text field on my phone",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 3,
+    "ms": 16.8
+   },
+   {
+    "q": "what I was writing vanished when I closed the window",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 17.5
+   },
+   {
+    "q": "stop agents from filling up the hard drive",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 5,
+    "ms": 17.5
+   },
+   {
+    "q": "repeat a job every week automatically",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 3,
+    "ms": 10.5
+   },
+   {
+    "q": "who is allowed to log in and what they may do",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 19.6
+   },
+   {
+    "q": "how much time agents spend looking through the codebase",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 1,
+    "ms": 15.6
+   },
+   {
+    "q": "skip the password when the oauth proxy already signed me in",
+    "kind": "paraphrase",
+    "words": 0,
+    "blended": 3,
+    "ms": 13
+   },
+   {
+    "q": "secrets vault",
+    "kind": "words",
+    "words": 1,
+    "blended": 1,
+    "ms": 7.5
+   },
+   {
+    "q": "annotate preview images",
+    "kind": "words",
+    "words": 1,
+    "blended": 1,
+    "ms": 11.4
+   },
+   {
+    "q": "watchdog running tasks",
+    "kind": "words",
+    "words": 1,
+    "blended": 1,
+    "ms": 20.1
+   },
+   {
+    "q": "disk guard",
+    "kind": "words",
+    "words": 1,
+    "blended": 1,
+    "ms": 10.4
+   },
+   {
+    "q": "recurring tasks",
+    "kind": "words",
+    "words": 2,
+    "blended": 2,
+    "ms": 17.2
+   },
+   {
+    "q": "glossary suggestions",
+    "kind": "words",
+    "words": 2,
+    "blended": 2,
+    "ms": 7.5
+   },
+   {
+    "q": "sccache",
+    "kind": "words",
+    "words": 3,
+    "blended": 3,
+    "ms": 8.6
+   },
+   {
+    "q": "prompt trial",
+    "kind": "words",
+    "words": 4,
+    "blended": 4,
+    "ms": 10.8
+   },
+   {
+    "q": "dashboards tiles",
+    "kind": "words",
+    "words": 3,
+    "blended": 3,
+    "ms": 13.7
+   },
+   {
+    "q": "drafts survive",
+    "kind": "words",
+    "words": 1,
+    "blended": 1,
+    "ms": 7.6
+   }
+  ]
+ }
 }

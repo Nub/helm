@@ -11,9 +11,9 @@ import { when } from './time';
  * each opening into its runs in order. Re-runs of a failing command stand out.
  */
 type Run = { at: number; ms: number; failed: boolean };
-type Item = { kind: string; key: string; label: string; ms: number; idle_ms: number; runs: Run[]; failed: number; alongside: boolean };
+type Item = { kind: string; key: string; label: string; ms: number; idle_ms: number; runs: Run[]; failed: number; alongside: boolean; wait?: boolean };
 export type TaskTimeView = {
-  time: { work_ms: number | null; measured_ms: number; other_ms: number; items: Item[]; kinds: { kind: string; label: string; ms: number }[]; outside: { waiting_you_ms: number; review_ms: number; queued_ms: number; host_free_ms: number }; model: { turns: number; slow_turns: number; tokens: number } } | null;
+  time: { work_ms: number | null; measured_ms: number; other_ms: number; waiting_ms?: number; items: Item[]; kinds: { kind: string; label: string; ms: number }[]; outside: { waiting_you_ms: number; review_ms: number; queued_ms: number; host_free_ms: number }; model: { turns: number; slow_turns: number; tokens: number; gpt?: { calls: number; tokens: number } } } | null;
   headline: string;
   sentence: string;
   kinds: Record<string, string>;
@@ -21,8 +21,11 @@ export type TaskTimeView = {
 
 const short = (ms: number) => (ms >= 60_000 ? duration(ms) : `${Math.max(1, Math.round(ms / 1000))} s`);
 /** The validated series order (styles.css --series-N), one colour per kind in a fixed order. */
-const ORDER = ['model', 'compile', 'test', 'run', 'git', 'script', 'command', 'files', 'helm', 'web', 'subagents', 'tools', 'idle', 'other'];
-const colour = (kind: string) => (kind === 'other' || kind === 'idle' ? 'var(--line-strong)' : `var(--series-${(ORDER.indexOf(kind) % 8) + 1})`);
+const ORDER = ['model', 'compile', 'test', 'run', 'git', 'script', 'command', 'files', 'helm', 'web', 'subagents', 'agents', 'starting', 'tools'];
+/** Waits inside the work time (server/tasktime.ts WAIT_KINDS): hatched, so "waiting" reads apart from working. */
+const WAITS = new Set(['queue', 'director', 'rate', 'restart', 'stopped']);
+const colour = (kind: string) =>
+  kind === 'other' || kind === 'idle' ? 'var(--line-strong)' : WAITS.has(kind) ? 'repeating-linear-gradient(135deg, var(--line-strong) 0 3px, transparent 3px 6px)' : `var(--series-${(Math.max(0, ORDER.indexOf(kind)) % 6) + 1})`;
 
 export function TaskTimeCard({ taskId }: { taskId: string }) {
   const { data } = useLive<TaskTimeView>(`/api/tasks/${taskId}/time`, (m) => m.type === 'project');
@@ -47,6 +50,11 @@ export function TaskTimeCard({ taskId }: { taskId: string }) {
       <div className="tt-bar" role="img" aria-label={x.kinds.map((k) => `${k.label} ${short(k.ms)}`).join(', ')}>
         {total > 0 && x.kinds.map((k) => <span key={k.kind} style={{ width: `${(k.ms / total) * 100}%`, background: colour(k.kind) }} title={`${k.label}: ${short(k.ms)}`} />)}
       </div>
+      {x.waiting_ms && x.work_ms ? (
+        <p className="small muted">
+          Working {short(x.work_ms - x.waiting_ms)} · waiting {short(x.waiting_ms)}
+        </p>
+      ) : null}
       {data.sentence && <p className="small">{data.sentence}.</p>}
       {byKind.map((k) => (
         <section key={k.kind} className="tt-kind">
@@ -72,8 +80,8 @@ export function TaskTimeCard({ taskId }: { taskId: string }) {
         </section>
       )}
       <p className="muted small">
-        Measured from the agents' transcripts; "Not attributed" is work time they do not account for. Outside the work time: waiting on you {short(x.outside.waiting_you_ms)}, review {short(x.outside.review_ms)}, queued {short(x.outside.queued_ms)}
-        {x.outside.host_free_ms ? `, a host free while a heavy job waited ${short(x.outside.host_free_ms)}` : ''}. The model: {x.model.turns} stretches{x.model.slow_turns ? `, ${x.model.slow_turns} slow` : ''}, {Math.round(x.model.tokens / 1000)}k tokens.
+        Measured from the agents' transcripts and Helm's records of commands, queues and questions; "Not attributed" is work time neither accounts for. Outside the work time: waiting on you {short(x.outside.waiting_you_ms)}, review {short(x.outside.review_ms)}, queued {short(x.outside.queued_ms)}
+        {x.outside.host_free_ms ? `, a host free while a heavy job waited ${short(x.outside.host_free_ms)}` : ''}. The model: {x.model.turns} stretches{x.model.slow_turns ? `, ${x.model.slow_turns} slow` : ''}, {Math.round(x.model.tokens / 1000)}k work tokens{x.model.gpt?.calls ? `; GPT, apart from Claude: ${x.model.gpt.calls} call${x.model.gpt.calls === 1 ? '' : 's'}, ${Math.round(x.model.gpt.tokens / 1000)}k tokens` : ''}.
       </p>
     </Fold>
   );

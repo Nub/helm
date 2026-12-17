@@ -82,11 +82,10 @@ await check('the old Inbox archive is not listed among discussions', () => {
   assert.ok(!listed().includes('Earlier requests (from the Inbox)'));
 });
 
-await check("a task-less question from the director still starts a real discussion", () => {
+await check("a task-less question from the director goes to its holder, not a discussion", () => {
   const { home } = R.createRequest({ projectId: pid, agentId: 'ag_dir', kind: 'question', title: 'Should Helm support Gemini?', body: '', importance: 3, blocking: false });
-  assert.equal(home.kind, 'discussion');
-  assert.equal(home.requests_agent_id, null);
-  assert.ok(listed().includes('Should Helm support Gemini?'));
+  assert.ok(home.requests_agent_id);
+  assert.ok(!listed().includes('Should Helm support Gemini?'));
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ', some failed' : ''}.`);
